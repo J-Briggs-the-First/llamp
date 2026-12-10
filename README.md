@@ -1,0 +1,67 @@
+# Llamp
+
+A modern, clean-room music player inspired by the classic desktop players of the late 90s.
+Rust audio core, TypeScript UI, built on [Tauri 2](https://tauri.app). Ubuntu first; Windows,
+macOS, Android and iOS later from the same codebase.
+
+> Llamp is an original project. It contains no code, artwork or trademarks from Winamp or
+> Llama Group. The llama-with-headphones mascot in `branding/` is original artwork.
+
+## What works (Phase 1 MVP)
+
+- Plays local MP3, FLAC, OGG/Vorbis, WAV, M4A/AAC, AIFF and more (Symphonia decoder, pure Rust)
+- 10-band equalizer (31 Hz to 16 kHz) with preamp, 20+ presets, quick shapes and saved presets
+- Playlists: add files or folders, drag files in from the file manager, reorder by dragging,
+  rename (double-click the title), delete, search, multi-select (Ctrl/Shift), Delete to remove
+- Shuffle, repeat all / one, elapsed or remaining time (click the clock), Up next and History
+- GPU visualizer (WebGL2): Spectrum, Halo and Scope modes, plus a mini meter in the now-playing card
+- Cover art from tags or `cover.jpg` / `folder.jpg`, bitrate and sample rate display
+- Open with: `llamp song.mp3 ~/Music/Album` adds and plays them
+- Everything is remembered between launches (playlists, EQ, volume, view)
+
+### Keyboard
+
+| Key | Action | Key | Action |
+|---|---|---|---|
+| Z | Previous | X | Play / restart |
+| C or Space | Pause / resume | V | Stop |
+| B | Next | S / R | Shuffle / repeat |
+| ← / → | Seek 5 s | ↑ / ↓ | Volume |
+| J | Search | L or Ctrl+O | Add files |
+| Enter | Play selected | Delete | Remove selected |
+
+## Build on Ubuntu
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev libasound2-dev libssl-dev librsvg2-dev \
+  libayatana-appindicator3-dev build-essential pkg-config curl
+curl https://sh.rustup.rs -sSf | sh       # Rust
+# Node 20+ and pnpm (npm i -g pnpm)
+pnpm install
+pnpm tauri dev                            # run with hot reload
+pnpm tauri build --bundles deb,appimage   # installers in src-tauri/target/release/bundle/
+cd src-tauri && cargo test                # engine tests
+```
+
+## Layout
+
+```
+src-tauri/src/audio/engine.rs    decoder thread, output callback, play/pause/seek/end-of-track
+src-tauri/src/audio/eq.rs        10-band biquad equalizer + preamp
+src-tauri/src/audio/analyzer.rs  FFT spectrum (64 log bands) and waveform for visualizers
+src-tauri/src/audio/resample.rs  streaming resampler to the sound card's rate
+src-tauri/src/library.rs         folder scanning, tags, cover art
+src-tauri/src/lib.rs             Tauri commands and the 60 fps frame event
+src/main.ts                      UI state, playlists, queue, EQ panel, shortcuts
+src/visualizer.ts                WebGL2 shader visualizer
+src/styles.css                   default dark skin
+```
+
+## Roadmap
+
+1. **MVP** (done): local playback, playlists, EQ, dark skin, modern visualizer.
+2. **Classic mode**: refreshed compact classic layout, `.wsz` skin loading, skin picker,
+   Milkdrop-style presets (butterchurn), media library with artists and albums, MPRIS media keys,
+   global hotkeys, gapless and crossfade, ReplayGain, internet radio.
+3. **Spotify plugin** (Premium account, Spotify developer terms), last.fm scrobbling.
+4. **Windows and macOS builds**, then Android and iOS.

@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Llamp</title>
+    <link rel="icon" href="/llama.svg" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <div class="app">
+      <!-- Top bar: brand, now playing, transport, search -->
+      <header class="topbar">
+        <div class="brand"><img src="/llama.svg" alt="" /><span>llamp</span></div>
+
+        <section class="nowcard" aria-label="Now playing">
+          <img class="art" id="np-art" alt="" />
+          <button class="clock" id="np-time" title="Click to toggle elapsed / remaining">0:00</button>
+          <div class="np-meta">
+            <div class="np-title" id="np-title">Nothing playing</div>
+            <div class="np-sub"><span id="np-artist">Drop music here to start</span><span class="np-tech" id="np-tech"></span></div>
+            <input type="range" class="seek" id="seek" min="0" max="1000" value="0" aria-label="Seek" />
+          </div>
+          <div class="miniviz"><canvas id="miniviz"></canvas></div>
+        </section>
+
+        <div class="transport">
+          <button class="icon toggle" id="btn-shuffle" title="Shuffle (S)"></button>
+          <button class="icon" id="btn-prev" title="Previous (Z)"></button>
+          <button class="icon play" id="btn-play" title="Play / Pause (X / C)"></button>
+          <button class="icon" id="btn-next" title="Next (B)"></button>
+          <button class="icon toggle" id="btn-repeat" title="Repeat (R)"></button>
+          <button class="icon small" id="btn-stop" title="Stop (V)"></button>
+        </div>
+
+        <div class="volume">
+          <button class="icon small" id="btn-mute" title="Mute"></button>
+          <input type="range" id="volume" min="0" max="100" value="80" aria-label="Volume" />
+        </div>
+
+        <label class="search">
+          <span class="search-ico" id="search-ico"></span>
+          <input id="search" type="search" placeholder="Search playlist (J)" />
+        </label>
+      </header>
+
+      <!-- Left: library and playlists -->
+      <aside class="sidebar">
+        <h3>Your library</h3>
+        <nav class="nav" id="nav-lib"></nav>
+        <h3 class="pl-head">Your playlists</h3>
+        <nav class="nav playlists" id="nav-playlists"></nav>
+        <div class="sidebar-foot">
+          <button class="ghost" id="btn-new-pl">+ New playlist</button>
+          <div class="add-row">
+            <button class="pill" id="btn-add-files">Add files</button>
+            <button class="pill" id="btn-add-folder">Add folder</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Centre: visualizer, EQ, playlist -->
+      <main class="center">
+        <section class="panel viz-panel">
+          <canvas id="viz"></canvas>
+          <div class="viz-modes" id="viz-modes"></div>
+          <div class="panel-toggles">
+            <button class="chip" id="toggle-eq"><i></i>Equalizer</button>
+            <button class="chip" id="toggle-viz"><i></i>Visualizer</button>
+          </div>
+        </section>
+
+        <section class="panel eq-panel" id="eq-panel">
+          <div class="eq-top">
+            <span class="eq-ico" id="eq-ico"></span>
+            <select id="eq-preset" aria-label="Preset"></select>
+            <button class="round" id="eq-save" title="Save as custom preset">+</button>
+            <div class="eq-shapes" id="eq-shapes"></div>
+            <div class="spacer"></div>
+            <div class="seg">
+              <button id="eq-on" class="on">On</button>
+              <button id="eq-reset">Reset</button>
+            </div>
+          </div>
+          <div class="eq-body">
+            <div class="preamp">
+              <div class="vslider" id="eq-preamp"></div>
+              <label>Preamp</label>
+            </div>
+            <div class="bands" id="eq-bands"></div>
+          </div>
+        </section>
+
+        <section class="panel list-panel">
+          <div class="list-head">
+            <img class="art" id="pl-art" alt="" />
+            <div>
+              <h2 id="pl-name" spellcheck="false">Playlist</h2>
+              <div class="muted" id="pl-info"></div>
+            </div>
+          </div>
+          <div class="table" id="track-table" tabindex="0">
+            <div class="thead"><span>#</span><span>Title</span><span>Artist</span><span>Album</span><span class="r">Time</span></div>
+            <div class="tbody" id="track-rows"></div>
+            <div class="empty" id="empty">
+              <img src="/llama.svg" alt="" />
+              <p>Drag files or folders here, or use <b>Add files</b>.</p>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Right: up next, history, now playing art -->
+      <aside class="rightbar">
+        <div class="tabs" id="right-tabs">
+          <button data-tab="next" class="active">Up next</button>
+          <button data-tab="history">History</button>
+        </div>
+        <div class="side-list" id="side-list"></div>
+        <h3>Now playing</h3>
+        <div class="np-big">
+          <img id="np-big-art" alt="" />
+          <div class="np-big-title" id="np-big-title">—</div>
+          <div class="muted" id="np-big-artist"></div>
+        </div>
+      </aside>
+    </div>
+    <div class="toast" id="toast"></div>
+  </body>
+</html>
