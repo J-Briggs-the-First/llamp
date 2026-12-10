@@ -5,7 +5,7 @@ Rust audio core, TypeScript UI, built on [Tauri 2](https://tauri.app). Ubuntu fi
 macOS, Android and iOS later from the same codebase.
 
 > Llamp is an original project. It contains no code, artwork or trademarks from Winamp or
-> Llama Group. The llama-with-headphones mascot in `branding/` is original artwork.
+> Llama Group. The circular gold lightning-bolt logo in `branding/` is original artwork.
 
 ## What works (Phase 1 MVP)
 
@@ -28,6 +28,7 @@ macOS, Android and iOS later from the same codebase.
 | B | Next | S / R | Shuffle / repeat |
 | ← / → | Seek 5 s | ↑ / ↓ | Volume |
 | J | Search | L or Ctrl+O | Add files |
+| E | Show / hide equalizer | Double-click | Play track |
 | Enter | Play selected | Delete | Remove selected |
 
 ## Build on Ubuntu

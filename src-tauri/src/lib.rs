@@ -1,5 +1,6 @@
 mod audio;
 mod library;
+mod media;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -13,6 +14,7 @@ use audio::analyzer::Analyzer;
 use audio::engine::{Engine, Event, PlayState, Status};
 use audio::eq::EqParams;
 use library::TrackMeta;
+use media::Media;
 
 #[derive(Clone, Serialize)]
 struct Frame {
@@ -50,6 +52,19 @@ fn player_set_volume(engine: State<Engine>, volume: f32) {
 fn player_set_eq(engine: State<Engine>, eq: EqParams) {
     engine.set_eq(eq);
 }
+#[tauri::command]
+async fn media_set_track(app: AppHandle, title: String, artist: Option<String>, album: Option<String>, duration: Option<f64>, path: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let cover = library::cover(&path).and_then(|c| media::cover_file(&app, &c));
+        app.state::<Media>().set_metadata(&title, artist.as_deref(), album.as_deref(), duration, cover.as_deref());
+    })
+    .await;
+}
+#[tauri::command]
+fn media_set_volume(media: State<Media>, volume: f64) {
+    media.set_volume(volume);
+}
+
 #[tauri::command]
 fn player_status(engine: State<Engine>) -> Status {
     engine.status()
@@ -89,6 +104,7 @@ fn spawn_frame_emitter(app: AppHandle) {
                 let engine = app.state::<Engine>();
                 let shared = engine.shared();
                 let status = shared.status();
+                app.state::<Media>().update(status.state, status.position);
                 let playing = status.state == PlayState::Playing;
                 // When not playing, send a few decaying frames and then slow down.
                 if !playing {
@@ -127,6 +143,7 @@ pub fn run() {
                 };
             });
             app.manage(engine);
+            app.manage(Media::new(app.handle()));
             spawn_frame_emitter(app.handle().clone());
             Ok(())
         })
@@ -143,6 +160,8 @@ pub fn run() {
             library_read_meta,
             library_cover,
             startup_paths,
+            media_set_track,
+            media_set_volume,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

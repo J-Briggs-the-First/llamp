@@ -43,6 +43,20 @@ export const player = {
   onError: (cb: (msg: string) => void): Promise<UnlistenFn> => listen<string>("player://error", (e) => cb(e.payload)),
 };
 
+export type MediaControl =
+  | { action: "play" | "pause" | "toggle" | "next" | "previous" | "stop" }
+  | { action: "seekBy"; seconds: number }
+  | { action: "setPosition"; seconds: number }
+  | { action: "setVolume"; volume: number };
+
+/** System media controls (MPRIS on Linux). */
+export const media = {
+  setTrack: (t: Track) =>
+    invoke<void>("media_set_track", { title: t.title, artist: t.artist ?? null, album: t.album ?? null, duration: t.duration ?? null, path: t.path }),
+  setVolume: (volume: number) => invoke<void>("media_set_volume", { volume }),
+  onControl: (cb: (c: MediaControl) => void): Promise<UnlistenFn> => listen<MediaControl>("media://control", (e) => cb(e.payload)),
+};
+
 export const library = {
   scan: (paths: string[]) => invoke<string[]>("library_scan", { paths }),
   readMeta: (paths: string[]) => invoke<Track[]>("library_read_meta", { paths }),

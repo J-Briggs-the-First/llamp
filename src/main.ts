@@ -1,6 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { player, library, AUDIO_EXTS, type Track, type Frame, type EqSettings, type PlayState } from "./api";
+import { player, library, media, AUDIO_EXTS, type Track, type Frame, type EqSettings, type PlayState } from "./api";
 import { icons } from "./icons";
 import { BAND_LABELS, BUILTIN_PRESETS, QUICK_SHAPES } from "./presets";
 import { Visualizer, VIZ_MODES, type VizMode } from "./visualizer";
@@ -35,6 +35,7 @@ interface Persisted {
   vizOn: boolean;
   eqPanel: boolean;
   timeRemaining: boolean;
+  uiVersion?: number;
 }
 
 const STORE_KEY = "llamp.state.v1";
@@ -57,15 +58,21 @@ function defaults(): Persisted {
     history: [],
     vizMode: "spectrum",
     vizOn: true,
-    eqPanel: true,
+    eqPanel: false,
     timeRemaining: false,
+    uiVersion: 2,
   };
 }
 
 function loadState(): Persisted {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    if (raw) return { ...defaults(), ...JSON.parse(raw) };
+    if (raw) {
+      const s: Persisted = { ...defaults(), ...JSON.parse(raw) };
+      // v2: the equalizer starts hidden so the playlist is the focus.
+      if ((s.uiVersion ?? 1) < 2) Object.assign(s, { eqPanel: false, uiVersion: 2 });
+      return s;
+    }
   } catch {
     /* fall through to defaults */
   }
@@ -176,6 +183,7 @@ async function playIndex(index: number, autoplay = true) {
   position = 0;
   duration = t.duration ?? 0;
   await player.load(t.path, autoplay);
+  media.setTrack(t).catch(() => {});
   st.history = [t, ...st.history.filter((h) => h.path !== t.path)].slice(0, 50);
   save();
   renderNowPlaying();
@@ -374,6 +382,7 @@ function renderToggles() {
   rep.title = `Repeat: ${st.repeat} (R)`;
   $("btn-mute").innerHTML = st.muted || st.volume === 0 ? icons.mute : icons.volume;
   $("toggle-eq").classList.toggle("on", st.eqPanel);
+  $("btn-eq").classList.toggle("on", st.eqPanel);
   $("toggle-viz").classList.toggle("on", st.vizOn);
   $("eq-panel").classList.toggle("hidden", !st.eqPanel);
   document.querySelector(".viz-panel")!.classList.toggle("hidden", !st.vizOn);
@@ -541,7 +550,7 @@ function setupEq() {
 // Wiring
 // ---------------------------------------------------------------------------
 
-const viz = new Visualizer($<HTMLCanvasElement>("viz"), $<HTMLCanvasElement>("miniviz"));
+const viz = new Visualizer($<HTMLCanvasElement>("viz"), $<HTMLCanvasElement>("miniviz"), $<HTMLCanvasElement>("halo"));
 viz.mode = st.vizMode;
 viz.enabled = st.vizOn;
 
@@ -552,6 +561,7 @@ function renderVizModes() {
 function applyVolume() {
   const v = st.muted ? 0 : st.volume;
   player.setVolume(v);
+  media.setVolume(v).catch(() => {});
   const el = $<HTMLInputElement>("volume");
   el.value = String(Math.round(st.volume * 100));
   setRangeFill(el);
@@ -592,7 +602,9 @@ function selectRow(i: number, e: MouseEvent | KeyboardEvent) {
     selected = new Set([i]);
     anchor = i;
   }
-  renderRows();
+  // Update classes in place: rebuilding rows between the two clicks of a
+  // double-click would swallow the dblclick event.
+  $("track-rows").querySelectorAll<HTMLElement>(".row").forEach((r) => r.classList.toggle("sel", selected.has(+r.dataset.i!)));
 }
 
 function removeSelected() {
@@ -741,11 +753,9 @@ function wire() {
   const rows = $("track-rows");
   rows.addEventListener("click", (e) => {
     const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
-    if (r) selectRow(+r.dataset.i!, e);
-  });
-  rows.addEventListener("dblclick", (e) => {
-    const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
-    if (r) playFromView(st.view, +r.dataset.i!);
+    if (!r) return;
+    if (e.detail === 2) playFromView(st.view, +r.dataset.i!);
+    else if (e.detail === 1) selectRow(+r.dataset.i!, e);
   });
   // Drag to reorder inside a playlist.
   let dragFrom = -1;
@@ -801,11 +811,13 @@ function wire() {
   });
 
   // Panels and visualizer modes
-  $("toggle-eq").onclick = () => {
+  const toggleEq = () => {
     st.eqPanel = !st.eqPanel;
     save();
     renderToggles();
   };
+  $("toggle-eq").onclick = toggleEq;
+  $("btn-eq").onclick = toggleEq;
   $("toggle-viz").onclick = () => {
     st.vizOn = !st.vizOn;
     viz.enabled = st.vizOn;
@@ -850,6 +862,7 @@ function wire() {
       case "v": player.stop(); break;
       case "b": next(); break;
       case "s": $("btn-shuffle").click(); break;
+      case "e": $("btn-eq").click(); break;
       case "r": $("btn-repeat").click(); break;
       case "l": addFilesDialog(); break;
       case "j": e.preventDefault(); $("search").focus(); break;
@@ -885,6 +898,20 @@ async function main() {
     errorStreak++;
     if (playState !== "paused" && errorStreak < Math.min(5, st.queue.length)) next(true);
   });
+  // Media keys, desktop media widgets and MPRIS controllers.
+  await media.onControl((c) => {
+    switch (c.action) {
+      case "play": playState === "paused" ? player.play() : playState === "stopped" ? playPause() : null; break;
+      case "pause": player.pause(); break;
+      case "toggle": playState === "playing" ? player.pause() : playPause(); break;
+      case "next": next(); break;
+      case "previous": prev(); break;
+      case "stop": player.stop(); break;
+      case "seekBy": player.seek(Math.max(0, position + c.seconds)); break;
+      case "setPosition": player.seek(c.seconds); break;
+      case "setVolume": st.volume = c.volume; st.muted = false; applyVolume(); break;
+    }
+  });
   // Files opened from the file manager or command line play straight away.
   const opened = await library.startupPaths().catch(() => []);
   if (opened.length) {
@@ -896,6 +923,7 @@ async function main() {
   // Restore the last track without auto-playing.
   if (current()) {
     await player.load(current()!.path, false);
+    media.setTrack(current()!).catch(() => {});
     renderNowPlaying();
   }
 }

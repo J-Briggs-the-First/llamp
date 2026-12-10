@@ -125,7 +125,7 @@ export class Visualizer {
   mode: VizMode = "spectrum";
   enabled = true;
 
-  constructor(private canvas: HTMLCanvasElement, private mini?: HTMLCanvasElement) {
+  constructor(private canvas: HTMLCanvasElement, private mini?: HTMLCanvasElement, private halo?: HTMLCanvasElement) {
     this.gl = canvas.getContext("webgl2", { antialias: false, premultipliedAlpha: false });
     if (this.gl) this.init(this.gl);
     else this.drawFallbackNotice();
@@ -195,6 +195,7 @@ export class Visualizer {
     }
     if (this.enabled) this.render();
     this.renderMini();
+    this.renderHalo();
   };
 
   private resize(c: HTMLCanvasElement) {
@@ -228,6 +229,54 @@ export class Visualizer {
     gl.uniform1f(this.uniforms.u_bass, Math.min(1, this.bass * 1.6));
     gl.uniform1i(this.uniforms.u_mode, this.mode === "spectrum" ? 0 : this.mode === "radial" ? 1 : 2);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  /** Halo of golden spectrum rays around the circular logo, top left. */
+  private renderHalo() {
+    const c = this.halo;
+    if (!c || c.clientWidth === 0) return;
+    this.resize(c);
+    const ctx = c.getContext("2d")!;
+    const { width: w, height: h } = c;
+    const cx = w / 2;
+    const cy = h / 2;
+    const scale = w / c.clientWidth;
+    const r0 = 23.5 * scale; // just outside the 44px logo
+    const maxLen = (w / 2 - r0) * 0.92;
+    ctx.clearRect(0, 0, w, h);
+    const bass = Math.min(1, this.bass * 1.6);
+    // soft glow that breathes with the bass
+    const glow = ctx.createRadialGradient(cx, cy, r0 * 0.9, cx, cy, r0 + maxLen);
+    glow.addColorStop(0, `rgba(247,183,49,${0.10 + bass * 0.35})`);
+    glow.addColorStop(1, "rgba(247,183,49,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, w, h);
+    const rays = 56;
+    const t = performance.now() / 1000;
+    ctx.lineCap = "round";
+    ctx.lineWidth = Math.max(1.5, 2.1 * scale);
+    for (let k = 0; k < rays; k++) {
+      // mirror left/right so the halo is symmetric, bass at the bottom
+      const half = k < rays / 2 ? k : rays - 1 - k;
+      const band = Math.floor(2 + (half / (rays / 2)) * 44);
+      const v = this.smooth[band] ?? 0;
+      const len = 1.5 * scale + v * maxLen;
+      const a = Math.PI / 2 + (k / rays) * Math.PI * 2 + Math.sin(t * 0.3) * 0.05;
+      const x0 = cx + Math.cos(a) * r0;
+      const y0 = cy + Math.sin(a) * r0;
+      const x1 = cx + Math.cos(a) * (r0 + len);
+      const y1 = cy + Math.sin(a) * (r0 + len);
+      const g = ctx.createLinearGradient(x0, y0, x1, y1);
+      g.addColorStop(0, "#c9780c");
+      g.addColorStop(1, v > 0.6 ? "#fff1c2" : "#f7b731");
+      ctx.strokeStyle = g;
+      ctx.globalAlpha = 0.35 + v * 0.65;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
   }
 
   /** Small mirrored bar meter for the now-playing card. */
