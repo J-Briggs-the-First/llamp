@@ -1,5 +1,5 @@
 // Thin typed wrapper over the Rust core.
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type PlayState = "stopped" | "playing" | "paused";
@@ -13,6 +13,7 @@ export interface Track {
   duration?: number | null;
   bitrate?: number | null;
   sampleRate?: number | null;
+  format?: string | null;
   /** "spotify" for imported tracks with no local file (path is a spotify: URI). */
   source?: "spotify";
 }
@@ -59,7 +60,19 @@ export const media = {
   onControl: (cb: (c: MediaControl) => void): Promise<UnlistenFn> => listen<MediaControl>("media://control", (e) => cb(e.payload)),
 };
 
+export interface ImportProgress {
+  phase: "scanning" | "reading";
+  done: number;
+  total: number;
+}
+
 export const library = {
+  scanBulk: (paths: string[]) => invoke<string[]>("library_scan_bulk", { paths }),
+  readMetaBulk: (paths: string[]) => invoke<Track[]>("library_read_meta_bulk", { paths }),
+  cancel: () => invoke<void>("library_cancel"),
+  onProgress: (cb: (p: ImportProgress) => void): Promise<UnlistenFn> => listen<ImportProgress>("library://progress", (e) => cb(e.payload)),
+  /** URL that serves a track's cover art straight from disk (404 when it has none). */
+  coverUrl: (path: string) => convertFileSrc(path, "cover"),
   scan: (paths: string[]) => invoke<string[]>("library_scan", { paths }),
   readMeta: (paths: string[]) => invoke<Track[]>("library_read_meta", { paths }),
   cover: (path: string) => invoke<string | null>("library_cover", { path }),
@@ -111,4 +124,10 @@ export const spotify = {
   playlists: () => invoke<SpotifyPlaylist[]>("spotify_playlists"),
   tracks: (id: string) => invoke<SpotifyTrack[]>("spotify_playlist_tracks", { id }),
   open: (uri: string) => invoke<void>("spotify_open", { uri }),
+};
+
+/** Playlists, library, history and queue: kept in a file, not browser storage. */
+export const stateFile = {
+  load: () => invoke<string | null>("state_load"),
+  save: (json: string) => invoke<void>("state_save", { json }),
 };

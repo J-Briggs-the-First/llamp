@@ -16,14 +16,19 @@ macOS, Android and iOS later from the same codebase.
 - Shuffle, repeat all / one, elapsed or remaining time (click the clock), Up next and History
 - GPU visualizer (WebGL2): Spectrum, Halo and Scope modes, plus a mini meter in the now-playing card
 - Cover art from tags or `cover.jpg` / `folder.jpg`; tracks without art get a generated cover
-- Songs, Albums and Artists views, History and Up next, status bar
+- Songs, Albums and Artists views (artists use their album art), History and Up next, status bar
+- Large collections: Add folder scans and reads tags on all CPU cores with a progress window
+  (percentage, songs added, time left, Cancel). Lists draw only the rows on screen, so 150,000 songs scroll smoothly
+- Sortable columns (click a title: ascending, descending, off) and a column picker (⋮) with Track, Bitrate,
+  Sample rate, Format and File
 - Settings (gear, top left or Ctrl+,): accent colour, layout, seek step, resume, history, reset
 - Playlist files: import M3U, M3U8, PLS and XSPF (button, drag and drop or `llamp list.m3u8`); export as M3U8
 - Spotify playlist import (Settings › Spotify): sign in with your own Spotify app's Client ID (PKCE, no secret). Tracks are matched to local files; the rest open in Spotify
-- Custom title bar with settings, collapsible left sidebar (Ctrl+B) and right panel (Ctrl+Shift+B); play / pause always in the centre
+- Custom title bar with settings; collapse buttons inside each sidebar (Ctrl+B left, Ctrl+Shift+B right); play / pause always in the centre
 - MPRIS: media keys, desktop media widgets and controllers such as Empress
 - Open with: `llamp song.mp3 ~/Music/Album` adds and plays them
-- Everything is remembered between launches (playlists, EQ, volume, view)
+- Everything is remembered between launches. The library, playlists and history are kept in
+  `~/.local/share/app.llamp.player/library.json`; settings stay in the web view's storage
 
 ### Keyboard
 

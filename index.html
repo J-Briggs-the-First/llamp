@@ -14,12 +14,9 @@
       <div class="titlebar" data-tauri-drag-region>
         <div class="tb-left">
           <button class="tb-btn" id="btn-settings" title="Settings (Ctrl+,)" aria-label="Settings"></button>
-          <button class="tb-btn" id="btn-left" title="Collapse sidebar (Ctrl+B)" aria-label="Toggle left sidebar"></button>
         </div>
         <div class="tb-title" id="tb-title" data-tauri-drag-region>Llamp</div>
         <div class="tb-right">
-          <button class="tb-btn" id="btn-right" title="Collapse right panel (Ctrl+Shift+B)" aria-label="Toggle right panel"></button>
-          <span class="tb-sep"></span>
           <button class="tb-btn win" id="win-min" title="Minimise" aria-label="Minimise"></button>
           <button class="tb-btn win" id="win-max" title="Maximise" aria-label="Maximise"></button>
           <button class="tb-btn win close" id="win-close" title="Close" aria-label="Close"></button>
@@ -28,7 +25,6 @@
       <!-- Top bar: play / pause sits in the exact centre of the window -->
       <header class="topbar">
         <div class="top-left">
-          <div class="brand"><img src="/logo.svg" alt="" /><span>llamp</span></div>
           <section class="nowcard" aria-label="Now playing">
             <img class="art" id="np-art" alt="" />
             <button class="clock" id="np-time" title="Click to toggle elapsed / remaining">0:00</button>
@@ -65,7 +61,10 @@
 
       <!-- Left: library and playlists -->
       <aside class="sidebar">
-        <h3>Your library</h3>
+        <div class="side-head">
+          <h3>Your library</h3>
+          <button class="icon small collapse" id="btn-left" title="Collapse sidebar (Ctrl+B)" aria-label="Collapse sidebar"></button>
+        </div>
         <nav class="nav" id="nav-lib"></nav>
         <h3 class="pl-head">Your playlists</h3>
         <nav class="nav playlists" id="nav-playlists"></nav>
@@ -124,8 +123,9 @@
             <button class="btn small" id="pl-export" title="Save this playlist as an M3U8 file">Export</button>
           </div>
           <div class="table" id="track-table" tabindex="0">
-            <div class="thead"><span>#</span><span>Title</span><span>Artist</span><span>Album</span><span class="r">Time</span></div>
-            <div class="tbody" id="track-rows"></div>
+            <div class="thead" id="thead"></div>
+            <div class="tbody" id="track-scroll"><div class="vrows" id="track-rows"></div></div>
+            <div class="col-menu" id="col-menu" hidden></div>
             <div class="empty" id="empty">
               <img src="/logo.svg" alt="" />
               <p>Drag files or folders here, or use <b>Add files</b>.</p>
@@ -137,9 +137,12 @@
 
       <!-- Right: up next, history, now playing art -->
       <aside class="rightbar">
-        <div class="tabs" id="right-tabs">
+        <div class="right-head">
+          <div class="tabs" id="right-tabs">
           <button data-tab="history" class="active">History</button>
           <button data-tab="next">Up next</button>
+          </div>
+          <button class="icon small collapse" id="btn-right" title="Collapse panel (Ctrl+Shift+B)" aria-label="Collapse right panel"></button>
         </div>
         <div class="side-list" id="side-list"></div>
         <h3>Now playing</h3>
@@ -180,6 +183,17 @@
           <span class="muted" id="sp-note">Tracks are matched to your local files. Unmatched tracks open in Spotify.</span>
           <button class="btn primary" id="sp-go">Import selected</button>
         </div>
+      </div>
+    </div>
+    <!-- Adding music progress -->
+    <div class="modal" id="import-modal" hidden>
+      <div class="sheet progress-sheet" role="dialog" aria-modal="true" aria-labelledby="imp-title">
+        <h2 id="imp-title">Adding music</h2>
+        <div class="imp-phase" id="imp-phase">Finding music files…</div>
+        <div class="bar"><i id="imp-bar"></i></div>
+        <div class="imp-stats"><span id="imp-count"></span><b id="imp-pct"></b></div>
+        <div class="imp-time" id="imp-time"></div>
+        <button class="btn" id="imp-cancel">Cancel</button>
       </div>
     </div>
     <div class="toast" id="toast"></div>

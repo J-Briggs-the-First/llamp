@@ -1,5 +1,5 @@
 mod audio;
-mod library;
+pub mod library;
 mod media;
 mod playlists;
 mod spotify;
@@ -124,6 +124,60 @@ async fn library_read_meta(paths: Vec<String>) -> Vec<TrackMeta> {
         .await
         .unwrap_or_default()
 }
+/// Cancels a running bulk import.
+struct ImportCancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+#[tauri::command]
+async fn library_scan_bulk(app: AppHandle, paths: Vec<String>) -> Vec<String> {
+    let cancel = app.state::<ImportCancel>().0.clone();
+    cancel.store(false, Ordering::Relaxed);
+    tauri::async_runtime::spawn_blocking(move || {
+        library::scan_with_progress(&paths, &cancel, |p| {
+            let _ = app.emit("library://progress", p);
+        })
+    })
+    .await
+    .unwrap_or_default()
+}
+#[tauri::command]
+async fn library_read_meta_bulk(app: AppHandle, paths: Vec<String>) -> Vec<TrackMeta> {
+    let cancel = app.state::<ImportCancel>().0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        library::read_meta_bulk(paths, cancel, |p| {
+            let _ = app.emit("library://progress", p);
+        })
+    })
+    .await
+    .unwrap_or_default()
+}
+#[tauri::command]
+fn library_cancel(cancel: State<ImportCancel>) {
+    cancel.0.store(true, Ordering::Relaxed);
+}
+
+/// The library (playlists, history, queue) lives in a file: it can be far
+/// larger than browser storage allows.
+fn state_file(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_data_dir().ok()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("library.json"))
+}
+#[tauri::command]
+async fn state_load(app: AppHandle) -> Option<String> {
+    let p = state_file(&app)?;
+    tauri::async_runtime::spawn_blocking(move || std::fs::read_to_string(p).ok()).await.ok().flatten()
+}
+#[tauri::command]
+async fn state_save(app: AppHandle, json: String) -> Result<(), String> {
+    let p = state_file(&app).ok_or("no data folder")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &p)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn library_cover(path: String) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || library::cover(&path)).await.ok().flatten()
@@ -170,6 +224,25 @@ fn spawn_frame_emitter(app: AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(ImportCancel(Default::default()))
+        // cover://localhost/<path> serves album art straight from the file, so
+        // the UI can lazy-load thousands of covers without holding them in memory.
+        .register_asynchronous_uri_scheme_protocol("cover", |_ctx, req, responder| {
+            let raw = req.uri().path().trim_start_matches('/').to_string();
+            std::thread::spawn(move || {
+                let path = percent_encoding::percent_decode_str(&raw).decode_utf8_lossy().into_owned();
+                let path = if path.starts_with('/') { path } else { format!("/{path}") };
+                let res = match library::cover_bytes(&path) {
+                    Some((mime, bytes)) => tauri::http::Response::builder()
+                        .header("Content-Type", mime)
+                        .header("Cache-Control", "max-age=86400")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(bytes),
+                    None => tauri::http::Response::builder().status(404).body(Vec::new()),
+                };
+                responder.respond(res.unwrap_or_else(|_| tauri::http::Response::new(Vec::new())));
+            });
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -197,6 +270,11 @@ pub fn run() {
             library_scan,
             library_read_meta,
             library_cover,
+            library_scan_bulk,
+            library_read_meta_bulk,
+            library_cancel,
+            state_load,
+            state_save,
             startup_paths,
             media_set_track,
             media_set_volume,
@@ -216,4 +294,5 @@ pub fn run() {
 #[doc(hidden)]
 pub mod test_support {
     pub use crate::audio::engine::{Engine, Event};
+    pub use crate::library;
 }

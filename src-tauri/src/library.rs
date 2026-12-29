@@ -20,6 +20,7 @@ pub struct TrackMeta {
     pub duration: Option<f64>,
     pub bitrate: Option<u32>,
     pub sample_rate: Option<u32>,
+    pub format: Option<String>,
 }
 
 pub fn is_audio(path: &Path) -> bool {
@@ -69,8 +70,11 @@ pub fn read_meta(path: &str) -> TrackMeta {
         duration: None,
         bitrate: None,
         sample_rate: None,
+        format: p.extension().map(|e| e.to_string_lossy().to_ascii_uppercase()),
     };
-    let Ok(tagged) = lofty::read_from_path(p) else { return meta };
+    // Cover art is skipped here: it is loaded on demand through the cover:// protocol.
+    let opts = lofty::config::ParseOptions::new().read_cover_art(false);
+    let Ok(tagged) = lofty::probe::Probe::open(p).and_then(|pr| pr.options(opts).read()) else { return meta };
     let props = tagged.properties();
     let d = props.duration().as_secs_f64();
     meta.duration = (d > 0.0).then_some(d);
@@ -87,24 +91,119 @@ pub fn read_meta(path: &str) -> TrackMeta {
     meta
 }
 
-/// Returns embedded cover art (or a cover image in the same folder) as a data URL.
-pub fn cover(path: &str) -> Option<String> {
+/// Embedded cover art, or a cover image in the same folder: (mime, bytes).
+pub fn cover_bytes(path: &str) -> Option<(String, Vec<u8>)> {
     let p = Path::new(path);
-    if let Ok(tagged) = lofty::read_from_path(p) {
+    let opts = lofty::config::ParseOptions::new().read_properties(false);
+    if let Ok(tagged) = lofty::probe::Probe::open(p).and_then(|pr| pr.options(opts).read()) {
         for tag in tagged.tags() {
             if let Some(pic) = tag.pictures().first() {
                 let mime = pic.mime_type().map(|m| m.as_str().to_string()).unwrap_or_else(|| "image/jpeg".into());
-                return Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(pic.data())));
+                return Some((mime, pic.data().to_vec()));
             }
         }
     }
     let dir = p.parent()?;
-    for name in ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "Cover.jpg", "Folder.jpg"] {
-        let f = dir.join(name);
-        if let Ok(bytes) = std::fs::read(&f) {
+    for name in ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "Cover.jpg", "Folder.jpg", "Front.jpg", "AlbumArt.jpg"] {
+        if let Ok(bytes) = std::fs::read(dir.join(name)) {
             let mime = if name.ends_with("png") { "image/png" } else { "image/jpeg" };
-            return Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)));
+            return Some((mime.into(), bytes));
         }
     }
     None
+}
+
+/// Cover art as a data URL (used for the desktop media widget).
+pub fn cover(path: &str) -> Option<String> {
+    let (mime, bytes) = cover_bytes(path)?;
+    Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
+// ---------------------------------------------------------------------------
+// Bulk import with progress, for whole music collections
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub phase: &'static str,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Walks folders, reporting how many audio files have been found so far.
+pub fn scan_with_progress(paths: &[String], cancel: &AtomicBool, report: impl Fn(Progress)) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut last = Instant::now();
+    for p in paths {
+        let path = Path::new(p);
+        if path.is_dir() {
+            let mut found = Vec::new();
+            for e in WalkDir::new(path).follow_links(true).into_iter().filter_map(Result::ok) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                if e.file_type().is_file() && is_audio(e.path()) {
+                    found.push(e.path().to_string_lossy().into_owned());
+                    if last.elapsed() > Duration::from_millis(120) {
+                        last = Instant::now();
+                        report(Progress { phase: "scanning", done: out.len() + found.len(), total: 0 });
+                    }
+                }
+            }
+            found.sort();
+            out.extend(found);
+        } else if is_audio(path) {
+            out.push(p.clone());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    out
+}
+
+/// Reads tags for many files on all CPU cores, keeping the input order.
+pub fn read_meta_bulk(files: Vec<String>, cancel: Arc<AtomicBool>, report: impl Fn(Progress) + Sync) -> Vec<TrackMeta> {
+    let total = files.len();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 12);
+    let mut slots: Vec<Option<TrackMeta>> = (0..total).map(|_| None).collect();
+    let slots_ptr = parking_lot::Mutex::new(&mut slots);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, TrackMeta)>();
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let (next, files, cancel) = (&next, &files, &cancel);
+            scope.spawn(move || loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= total {
+                    break;
+                }
+                if tx.send((i, read_meta(&files[i]))).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        let mut last = Instant::now();
+        let mut guard = slots_ptr.lock();
+        for (i, m) in rx {
+            guard[i] = Some(m);
+            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if last.elapsed() > Duration::from_millis(100) {
+                last = Instant::now();
+                report(Progress { phase: "reading", done: d, total });
+            }
+        }
+    });
+    report(Progress { phase: "reading", done: done.load(Ordering::Relaxed), total });
+    slots.into_iter().flatten().collect()
 }
