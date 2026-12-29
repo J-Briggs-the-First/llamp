@@ -16,6 +16,10 @@ export interface Track {
   format?: string | null;
   /** "spotify" for imported tracks with no local file (path is a spotify: URI). */
   source?: "spotify";
+  /** Listed in a playlist but not on this computer: shown greyed out until found. */
+  missing?: boolean;
+  /** The Spotify track this entry came from, kept after it is matched to a local file. */
+  spotifyUri?: string;
 }
 
 export interface Frame {
@@ -85,6 +89,7 @@ export interface ImportedPlaylist {
   name: string;
   paths: string[];
   missing: string[];
+  entries: { path: string; exists: boolean; title?: string | null; artist?: string | null; duration?: number | null }[];
 }
 
 export const playlists = {

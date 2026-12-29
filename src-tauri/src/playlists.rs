@@ -12,6 +12,40 @@ pub struct Imported {
     pub paths: Vec<String>,
     /// Entries that could not be found.
     pub missing: Vec<String>,
+    /// Every local entry in playlist order, found or not, with what the file says about it.
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, Serialize, Default, Clone)]
+pub struct Entry {
+    pub path: String,
+    pub exists: bool,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub duration: Option<f64>,
+}
+
+#[derive(Default, Clone)]
+struct Info {
+    title: Option<String>,
+    artist: Option<String>,
+    duration: Option<f64>,
+}
+
+/// "#EXTINF:123,Artist - Title" (or PLS "Title1=Artist - Title").
+fn label_info(label: &str, secs: Option<f64>) -> Info {
+    let label = label.trim();
+    let (artist, title) = match label.split_once(" - ") {
+        Some((a, t)) => (Some(a.trim().to_string()), t.trim().to_string()),
+        None => (None, label.to_string()),
+    };
+    Info { title: (!title.is_empty()).then_some(title), artist: artist.filter(|a| !a.is_empty()), duration: secs.filter(|d| *d > 0.0) }
+}
+
+fn tag(chunk: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    chunk.split_once(&open).and_then(|(_, r)| r.split_once(&close)).map(|(t, _)| xml_unescape(t.trim()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,39 +79,71 @@ fn xml_unescape(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
-fn entries(text: &str, ext: &str) -> (Option<String>, Vec<String>) {
+fn entries(text: &str, ext: &str) -> (Option<String>, Vec<(String, Info)>) {
     match ext {
         "pls" => {
-            let mut files: Vec<(u32, String)> = text
-                .lines()
-                .filter_map(|l| {
-                    let l = l.trim();
-                    let rest = l.strip_prefix("File").or_else(|| l.strip_prefix("file"))?;
-                    let (n, v) = rest.split_once('=')?;
-                    Some((n.trim().parse().ok()?, v.trim().to_string()))
+            use std::collections::BTreeMap;
+            let mut files: BTreeMap<u32, (String, Info)> = BTreeMap::new();
+            let mut titles: BTreeMap<u32, String> = BTreeMap::new();
+            let mut lens: BTreeMap<u32, f64> = BTreeMap::new();
+            for l in text.lines() {
+                let l = l.trim();
+                let Some((k, v)) = l.split_once('=') else { continue };
+                let k = k.trim().to_ascii_lowercase();
+                let num = |p: &str| k.strip_prefix(p).and_then(|n| n.parse::<u32>().ok());
+                if let Some(n) = num("file") {
+                    files.insert(n, (v.trim().to_string(), Info::default()));
+                } else if let Some(n) = num("title") {
+                    titles.insert(n, v.trim().to_string());
+                } else if let Some(n) = num("length") {
+                    if let Ok(d) = v.trim().parse() {
+                        lens.insert(n, d);
+                    }
+                }
+            }
+            let list = files
+                .into_iter()
+                .map(|(n, (f, _))| {
+                    let info = titles.get(&n).map(|t| label_info(t, lens.get(&n).copied())).unwrap_or_default();
+                    (f, info)
                 })
                 .collect();
-            files.sort_by_key(|(n, _)| *n);
-            (None, files.into_iter().map(|(_, v)| v).collect())
+            (None, list)
         }
         "xspf" => {
-            let title = text.split_once("<title>").and_then(|(_, r)| r.split_once("</title>")).map(|(t, _)| xml_unescape(t.trim()));
-            let locs = text
-                .split("<location>")
+            let head = text.split("<trackList>").next().unwrap_or(text);
+            let title = tag(head, "title");
+            let list = text
+                .split("<track>")
                 .skip(1)
-                .filter_map(|chunk| chunk.split_once("</location>").map(|(l, _)| xml_unescape(l.trim())))
+                .filter_map(|chunk| {
+                    let chunk = chunk.split("</track>").next().unwrap_or(chunk);
+                    let loc = tag(chunk, "location")?;
+                    let info = Info {
+                        title: tag(chunk, "title"),
+                        artist: tag(chunk, "creator"),
+                        duration: tag(chunk, "duration").and_then(|d| d.parse::<f64>().ok()).map(|ms| ms / 1000.0),
+                    };
+                    Some((loc, info))
+                })
                 .collect();
-            (title, locs)
+            (title, list)
         }
         _ => {
             let mut name = None;
             let mut out = Vec::new();
+            let mut pending = Info::default();
             for l in text.lines() {
                 let l = l.trim().trim_start_matches('\u{feff}');
                 if let Some(n) = l.strip_prefix("#PLAYLIST:") {
                     name = Some(n.trim().to_string());
+                } else if let Some(rest) = l.strip_prefix("#EXTINF:") {
+                    let (secs, label) = rest.split_once(',').unwrap_or((rest, ""));
+                    // "#EXTINF:123 tvg-id=..." attributes may follow the number.
+                    let secs = secs.split_whitespace().next().and_then(|n| n.parse::<f64>().ok());
+                    pending = label_info(label, secs);
                 } else if !l.is_empty() && !l.starts_with('#') {
-                    out.push(l.to_string());
+                    out.push((l.to_string(), std::mem::take(&mut pending)));
                 }
             }
             (name, out)
@@ -97,16 +163,25 @@ pub fn import(path: &Path) -> anyhow::Result<Imported> {
     let (title, list) = entries(&text, &ext);
     let mut paths = Vec::new();
     let mut missing = Vec::new();
-    for e in list {
-        match resolve(&e, base) {
-            Some(p) if p.is_file() => paths.push(p.to_string_lossy().into_owned()),
-            _ => missing.push(e),
+    let mut found = Vec::new();
+    for (e, info) in list {
+        let Some(p) = resolve(&e, base) else {
+            missing.push(e);
+            continue;
+        };
+        let exists = p.is_file();
+        let path = p.to_string_lossy().into_owned();
+        if exists {
+            paths.push(path.clone());
+        } else {
+            missing.push(e);
         }
+        found.push(Entry { path, exists, title: info.title, artist: info.artist, duration: info.duration });
     }
     let name = title
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported".into()));
-    Ok(Imported { name, paths, missing })
+    Ok(Imported { name, paths, missing, entries: found })
 }
 
 pub fn export_m3u(path: &Path, name: &str, tracks: &[ExportTrack]) -> anyhow::Result<()> {
@@ -144,6 +219,10 @@ mod tests {
         assert_eq!(m.name, "one");
         assert_eq!(m.paths.len(), 2);
         assert_eq!(m.missing.len(), 2);
+        // The missing local file is kept (greyed out in the UI); the web stream is not.
+        assert_eq!(m.entries.len(), 3);
+        assert!(!m.entries[2].exists);
+        assert_eq!(m.entries[0].title.as_deref(), Some("A"));
 
         std::fs::write(dir.join("two.pls"), "[playlist]\nFile2=My Music/b.flac\nFile1=My Music/a song.mp3\nNumberOfEntries=2\n").unwrap();
         let p = import(&dir.join("two.pls")).unwrap();

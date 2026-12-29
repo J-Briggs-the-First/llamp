@@ -66,7 +66,7 @@ interface Persisted {
 }
 
 const STORE_KEY = "llamp.state.v1";
-const APP_VERSION = "0.5.0";
+const APP_VERSION = "0.6.0";
 const uid = () => Math.random().toString(36).slice(2, 10);
 
 function defaults(): Persisted {
@@ -211,7 +211,7 @@ function allTracks(): Track[] {
   const seen = new Set<string>();
   const out: Track[] = [];
   for (const list of [st.library, ...st.playlists.map((p) => p.tracks)])
-    for (const t of list) if (!seen.has(t.path)) (seen.add(t.path), out.push(t));
+    for (const t of list) if (!seen.has(t.path) && !unavailable(t)) (seen.add(t.path), out.push(t));
   memo.gen = libGen;
   memo.all = out;
   memo.album = memo.artist = undefined;
@@ -343,11 +343,21 @@ async function playFromView(v: ViewKey, index: number) {
   await playIndex(Math.max(0, list.findIndex((x) => x.i === index)));
 }
 
-const isRemote = (t?: Track) => !!t && (t.source === "spotify" || t.path.startsWith("spotify:"));
+function isRemote(t?: Track) {
+  return !!t && (t.source === "spotify" || t.path.startsWith("spotify:"));
+}
+/** Greyed-out entries: Spotify-only songs and playlist songs not found on this computer. */
+function unavailable(t?: Track) {
+  return !!t && (!!t.missing || isRemote(t));
+}
 
 async function playIndex(index: number, autoplay = true) {
   const t = st.queue[index];
   if (!t) return;
+  if (t.missing && !isRemote(t)) {
+    toast(`“${t.title}” isn’t on this computer. Right-click it to locate the file.`);
+    return;
+  }
   if (isRemote(t)) {
     // No local file: hand the track to the Spotify app.
     spotify.open(t.path).catch((e) => toast(String(e)));
@@ -375,7 +385,7 @@ function nextIndex(auto: boolean): number {
     let i;
     let guard = 0;
     do i = Math.floor(Math.random() * n);
-    while ((i === st.queueIndex || isRemote(st.queue[i])) && ++guard < 200);
+    while ((i === st.queueIndex || unavailable(st.queue[i])) && ++guard < 200);
     return i;
   }
   // Step over Spotify-only entries when moving through the queue.
@@ -383,7 +393,7 @@ function nextIndex(auto: boolean): number {
     const i = st.queueIndex + k;
     if (i >= n && st.repeat !== "all" && auto) return -1;
     const j = i % n;
-    if (!isRemote(st.queue[j])) return j;
+    if (!unavailable(st.queue[j])) return j;
   }
   return -1;
 }
@@ -431,7 +441,7 @@ const isPlaylistFile = (p: string) => PLAYLIST_EXTS.includes(p.split(".").pop()?
 
 // --- Progress modal for large imports -------------------------------------
 
-const imp = { active: false, cancelled: false, start: 0, shown: false, timer: 0 };
+const imp = { active: false, cancelled: false, start: 0, shown: false, timer: 0, tick: 0, last: { phase: "scanning", done: 0, total: 0 } as ImportProgress };
 
 function importOpen() {
   Object.assign(imp, { active: true, cancelled: false, start: performance.now(), shown: false });
@@ -441,12 +451,15 @@ function importOpen() {
     imp.shown = true;
     $("import-modal").hidden = false;
   }, 350);
+  // Keep the clock moving even between progress reports.
+  imp.tick = window.setInterval(() => importUpdate(imp.last), 500);
   importUpdate({ phase: "scanning", done: 0, total: 0 });
 }
 
 function importClose() {
   imp.active = false;
   clearTimeout(imp.timer);
+  clearInterval(imp.tick);
   $("import-modal").hidden = true;
 }
 
@@ -460,6 +473,7 @@ function mins(ms: number) {
 
 function importUpdate(p: ImportProgress) {
   if (!imp.active) return;
+  imp.last = p;
   const bar = $("imp-bar");
   const elapsed = performance.now() - imp.start;
   if (p.phase === "scanning") {
@@ -472,17 +486,220 @@ function importUpdate(p: ImportProgress) {
     return;
   }
   const pct = p.total ? Math.floor((p.done / p.total) * 100) : 100;
-  $("imp-phase").textContent = "Reading song details…";
+  $("imp-phase").textContent = p.total && p.done >= p.total ? "Checking for duplicates and saving…" : "Reading song details…";
   bar.parentElement!.classList.remove("indeterminate");
   bar.style.width = `${pct}%`;
   $("imp-count").textContent = `${nf.format(p.done)} of ${nf.format(p.total)} songs added`;
   $("imp-pct").textContent = `${pct}%`;
   const rate = p.done / Math.max(elapsed, 1);
   const left = rate > 0 ? (p.total - p.done) / rate : 0;
-  $("imp-time").textContent = `Elapsed ${mins(elapsed)}${p.done > 20 && p.done < p.total ? ` · about ${left < 60_000 ? "under a minute" : `${Math.ceil(left / 60_000)} min`} left` : ""}`;
+  $("imp-time").textContent = `Elapsed ${mins(elapsed)}${p.done > 20 && p.done < p.total ? ` · ${left < 60_000 ? "less than a minute" : `about ${Math.ceil(left / 60_000)} min`} left` : ""}`;
 }
 
-async function addPaths(paths: string[]) {
+// --- Duplicates ------------------------------------------------------------
+
+const normText = (s?: string | null) =>
+  (s ?? "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+/** Same artist, title and album (ignoring case and punctuation) and lengths within 2 seconds. */
+const dupKey = (t: Track) => `${normText(t.artist)}|${normText(t.title)}|${normText(t.album)}`;
+const sameLength = (a: Track, b: Track) => !a.duration || !b.duration || Math.abs(a.duration - b.duration) <= 2;
+const LOSSLESS = ["FLAC", "WAV", "AIFF", "AIF", "ALAC", "APE", "WV"];
+function quality(t: Track) {
+  const fmt = (t.format ?? t.path.split(".").pop() ?? "").toUpperCase();
+  return (LOSSLESS.includes(fmt) ? 100_000 : 0) + (t.bitrate ?? 0) * 10 + (t.sampleRate ?? 0) / 1000;
+}
+
+/** For each set of duplicates keeps the best-quality copy. Returns removed path → kept track. */
+function findDuplicates(tracks: Track[]): Map<string, Track> {
+  const groups = new Map<string, Track[]>();
+  for (const t of tracks) {
+    if (unavailable(t)) continue;
+    const k = dupKey(t);
+    const g = groups.get(k);
+    g ? g.push(t) : groups.set(k, [t]);
+  }
+  const removed = new Map<string, Track>();
+  for (const g of groups.values()) {
+    if (g.length < 2) continue;
+    g.sort((a, b) => quality(b) - quality(a));
+    const kept: Track[] = [];
+    for (const t of g) {
+      const twin = kept.find((k) => sameLength(k, t));
+      if (twin) removed.set(t.path, twin);
+      else kept.push(t);
+    }
+  }
+  return removed;
+}
+
+/** Collapses each playlist (and queue, history) onto the kept copies, one entry per song. */
+function applyDuplicateRemoval(removed: Map<string, Track>, scope?: Playlist) {
+  const fix = (list: Track[]) => {
+    const seen = new Set<string>();
+    const out: Track[] = [];
+    for (const t of list) {
+      const keep = removed.get(t.path);
+      const u = keep ? { ...keep, spotifyUri: t.spotifyUri ?? keep.spotifyUri } : t;
+      const id = unavailable(u) ? `${u.path}#${out.length}` : u.path;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push(u);
+    }
+    return out;
+  };
+  if (scope) {
+    const before = scope.tracks.length;
+    scope.tracks = fix(scope.tracks);
+    return before - scope.tracks.length;
+  }
+  const before = allTracks().length;
+  st.library = fix(st.library);
+  for (const p of st.playlists) p.tracks = fix(p.tracks);
+  const cur = current();
+  st.history = fix(st.history);
+  st.queue = fix(st.queue);
+  st.queueIndex = cur ? st.queue.findIndex((t) => t.path === (removed.get(cur.path) ?? cur).path) : -1;
+  libGen++;
+  return before - allTracks().length;
+}
+
+async function removeDuplicates(wholeLibrary = false) {
+  const pl = wholeLibrary ? undefined : viewPlaylist();
+  const pool = pl ? pl.tracks : allTracks();
+  const removed = findDuplicates(pool);
+  // Inside a playlist the same file listed twice also counts.
+  const repeats = pl ? pl.tracks.filter((t, i) => !unavailable(t) && pl.tracks.findIndex((x) => x.path === t.path) !== i).length : 0;
+  const n = removed.size + repeats;
+  if (!n) return toast(pl ? "No duplicates in this playlist" : "No duplicates in your library");
+  const where = pl ? `“${esc(pl.name)}”` : "your library";
+  const ok = await ask(
+    `Remove ${nf.format(n)} duplicate${n === 1 ? "" : "s"}?`,
+    `Llamp keeps the best-quality copy of each song (lossless first, then the highest bitrate) and removes the other copies from ${where}${pl ? "" : " and your playlists"}. <b>Files on your disk are not deleted.</b>`,
+    "Remove duplicates"
+  );
+  if (!ok) return;
+  const gone = applyDuplicateRemoval(removed, pl);
+  if (pl) resyncQueue(`pl:${pl.id}`);
+  selected.clear();
+  save();
+  renderAll();
+  toast(`Removed ${nf.format(gone || n)} duplicate${(gone || n) === 1 ? "" : "s"}`);
+}
+
+function ask(title: string, html: string, okLabel = "OK"): Promise<boolean> {
+  $("ask-title").textContent = title;
+  $("ask-body").innerHTML = html;
+  $("ask-yes").textContent = okLabel;
+  $("ask-modal").hidden = false;
+  return new Promise((done) => {
+    const finish = (v: boolean) => {
+      $("ask-modal").hidden = true;
+      $("ask-yes").onclick = $("ask-no").onclick = null;
+      done(v);
+    };
+    $("ask-yes").onclick = () => finish(true);
+    $("ask-no").onclick = () => finish(false);
+  });
+}
+
+// --- Greyed-out playlist songs -------------------------------------------------
+
+/** Guess artist and title from a file name like "03 - Artist - Title.mp3". */
+function guessFromName(path: string): { artist?: string; title: string } {
+  const stem = baseName(path).replace(/\.[^.]+$/, "").replace(/^\d{1,3}[\s._-]+/, "");
+  const parts = stem.split(" - ");
+  return parts.length > 1 ? { artist: parts[0].trim(), title: parts.slice(1).join(" - ").trim() } : { title: stem.trim() };
+}
+
+/** Swaps greyed-out playlist entries for local songs that now match them. Returns how many were found. */
+function rematchMissing(only?: Playlist): number {
+  const local = allTracks();
+  const byPath = new Map(local.map((t) => [t.path, t]));
+  // File names only count when exactly one song in the library has that name ("01.mp3" doesn't).
+  const byName = new Map<string, Track | null>();
+  const byKey = new Map<string, Track>();
+  for (const t of local) {
+    const nm = baseName(t.path).toLowerCase();
+    byName.set(nm, byName.has(nm) ? null : t);
+    const k = matchKey(t.artist, t.title);
+    const prev = byKey.get(k);
+    if (!prev || quality(t) > quality(prev)) byKey.set(k, t);
+  }
+  let fixed = 0;
+  for (const p of only ? [only] : st.playlists) {
+    let changed = false;
+    p.tracks = p.tracks.map((t) => {
+      if (!unavailable(t)) return t;
+      let hit: Track | undefined;
+      if (!isRemote(t)) hit = byPath.get(t.path);
+      // Artist and title first; the playlist usually records them.
+      if (!hit && t.title && t.artist) hit = byKey.get(matchKey(t.artist, t.title));
+      if (!hit && !isRemote(t)) {
+        const named = byName.get(baseName(t.path).toLowerCase());
+        if (named && (!t.artist || normText(named.title) === normText(t.title))) hit = named;
+      }
+      if (!hit && !isRemote(t)) {
+        const g = guessFromName(t.path);
+        if (g.artist) hit = byKey.get(matchKey(g.artist, g.title));
+      }
+      if (!hit) return t;
+      fixed++;
+      changed = true;
+      return { ...hit, spotifyUri: t.spotifyUri };
+    });
+    if (changed) resyncQueue(`pl:${p.id}`);
+  }
+  if (fixed) libGen++;
+  return fixed;
+}
+
+async function findMissing() {
+  const pl = viewPlaylist();
+  if (!pl) return;
+  let fixed = rematchMissing(pl);
+  const left = pl.tracks.filter(unavailable).length;
+  if (left) {
+    const ok = await ask(
+      `${nf.format(left)} song${left === 1 ? " is" : "s are"} still missing`,
+      `${fixed ? `Found ${nf.format(fixed)} in your library. ` : ""}Choose a folder to look in: its music is added to your library and the greyed-out songs are matched by artist and title.`,
+      "Choose folder…"
+    );
+    if (ok) {
+      const res = await openDialog({ directory: true, multiple: true });
+      if (res) {
+        await addPaths(Array.isArray(res) ? res : [res], false);
+        fixed += rematchMissing(pl);
+      }
+    }
+  }
+  save();
+  renderAll();
+  const still = pl.tracks.filter(unavailable).length;
+  toast(fixed ? `Found ${nf.format(fixed)} song${fixed === 1 ? "" : "s"}${still ? `, ${nf.format(still)} still missing` : ""}` : still ? "No matches found" : "Nothing is missing");
+}
+
+/** Points one greyed-out entry (or any entry) at a file the person picks. */
+async function locateTrack(pl: Playlist, index: number) {
+  const res = await openDialog({ multiple: false, filters: [{ name: "Audio", extensions: AUDIO_EXTS }] });
+  if (!res || Array.isArray(res)) return;
+  const [meta] = await library.readMeta([res]);
+  if (!meta) return toast("Couldn’t read that file");
+  const old = pl.tracks[index];
+  pl.tracks[index] = { ...meta, spotifyUri: old?.spotifyUri };
+  if (!allTracks().some((t) => t.path === meta.path)) st.library.push(meta);
+  libGen++;
+  resyncQueue(`pl:${pl.id}`);
+  save();
+  renderAll();
+  toast(`Linked “${old?.title ?? meta.title}” to ${baseName(meta.path)}`);
+}
+
+async function addPaths(paths: string[], toPlaylist = true) {
   const lists = paths.filter(isPlaylistFile);
   paths = paths.filter((p) => !isPlaylistFile(p));
   for (const l of lists) await importPlaylistFile(l);
@@ -498,19 +715,39 @@ async function addPaths(paths: string[]) {
     importUpdate({ phase: "reading", done: 0, total: fresh.length });
     const metas = fresh.length ? await library.readMetaBulk(fresh) : [];
     if (imp.cancelled) return toast("Adding music cancelled: nothing was added");
-    st.library.push(...metas);
-    const byPath = new Map(metas.map((m) => [m.path, m]));
-    // When a playlist is open, the songs are added to it too.
-    const pl = viewPlaylist();
+    // Other copies of songs already in the library (or twice in this batch) are left out;
+    // the best-quality copy wins.
+    const dupes = findDuplicates([...known.values(), ...metas]);
+    const added = metas.filter((m) => !dupes.has(m.path));
+    // A better copy of a song you already had replaces the old one.
+    // (Only where the better copy is new: duplicates already in the library are left to Remove duplicates.)
+    const upgraded = [...dupes].filter(([p, keep]) => known.has(p) && !known.has(keep.path)).map(([p]) => p);
+    st.library.push(...added);
+    if (upgraded.length) applyDuplicateRemoval(new Map(upgraded.map((p) => [p, dupes.get(p)!])));
+    const byPath = new Map(added.map((m) => [m.path, m]));
+    // When a playlist is open, the songs are added to it too (once each).
+    const pl = toPlaylist ? viewPlaylist() : undefined;
     if (pl) {
-      pl.tracks.push(...files.map((f) => byPath.get(f) ?? known.get(f)!).filter(Boolean));
+      const inList = new Set(pl.tracks.map((t) => t.path));
+      for (const f of files) {
+        const t = byPath.get(f) ?? known.get(f) ?? dupes.get(f);
+        if (t && !inList.has(t.path)) (inList.add(t.path), pl.tracks.push(t));
+      }
       resyncQueue(`pl:${pl.id}`);
-    } else if (!isGroupView() && !isGridView()) st.view = "all";
+    } else if (toPlaylist && !isGroupView() && !isGridView()) st.view = "all";
+    libGen++;
+    const found = rematchMissing();
     save();
     renderAll();
     const secs = (performance.now() - imp.start) / 1000;
-    const skipped = files.length - fresh.length;
-    toast(`Added ${nf.format(metas.length)} song${metas.length === 1 ? "" : "s"}${skipped ? ` (${nf.format(skipped)} already in your library)` : ""}${secs > 3 ? ` in ${mins(secs * 1000)}` : ""}`);
+    const already = files.length - fresh.length;
+    const dupCount = metas.length - added.length;
+    const notes = [
+      already ? `${nf.format(already)} already in your library` : "",
+      dupCount ? `${nf.format(dupCount)} duplicate${dupCount === 1 ? "" : "s"} skipped` : "",
+      found ? `${nf.format(found)} missing playlist song${found === 1 ? "" : "s"} found` : "",
+    ].filter(Boolean);
+    toast(`Added ${nf.format(added.length)} song${added.length === 1 ? "" : "s"}${notes.length ? ` (${notes.join(", ")})` : ""}${secs > 3 ? ` in ${mins(secs * 1000)}` : ""}`);
   } finally {
     importClose();
   }
@@ -541,15 +778,17 @@ function renderNav() {
   lib.innerHTML = libItems
     .map(([k, name, ico, n]) => `<button data-view="${k}" class="${st.view === k || (k === "albums" && st.view.startsWith("album:")) || (k === "artists" && st.view.startsWith("artist:")) ? "active" : ""}">${ico}<span class="name">${name}</span><span class="count">${n ? nf.format(n) : ""}</span></button>`.replace("<button ", `<button title="${name}" `))
     .join("");
-  $("nav-playlists").innerHTML = st.playlists
-    .map((p) => {
-      const k = `pl:${p.id}`;
-      const playing = st.queueSource === k && playState === "playing";
-      return `<button data-view="${k}" title="${esc(p.name)}" class="${st.view === k ? "active" : ""}">${p.spotifyId ? icons.spotify : icons.list}<span class="name">${esc(p.name)}</span>${
+  const navItem = (p: Playlist) => {
+    const k = `pl:${p.id}`;
+    const playing = st.queueSource === k && playState === "playing";
+    return `<button data-view="${k}" title="${esc(p.name)}" class="${st.view === k ? "active" : ""}">${p.spotifyId ? icons.spotify : icons.list}<span class="name">${esc(p.name)}</span>${
         playing ? '<span class="playing-dot"></span>' : `<span class="count">${p.tracks.length ? nf.format(p.tracks.length) : ""}</span>`
       }<span class="del" data-del="${p.id}" title="Delete playlist">✕</span></button>`;
-    })
-    .join("");
+  };
+  const sp = st.playlists.filter((p) => p.spotifyId);
+  $("nav-playlists").innerHTML = st.playlists.filter((p) => !p.spotifyId).map(navItem).join("");
+  $("nav-spotify").innerHTML = sp.map(navItem).join("");
+  $("nav-spotify").hidden = $("sp-head").hidden = !sp.length;
 }
 
 function filtered(): { t: Track; i: number }[] {
@@ -580,7 +819,12 @@ function renderGrid() {
 
 function renderRows() {
   const grid = isGridView();
-  $("pl-export").hidden = !viewPlaylist();
+  const vp = viewPlaylist();
+  $("pl-export").hidden = !vp;
+  const nMissing = vp ? vp.tracks.filter(unavailable).length : 0;
+  $("pl-fix").hidden = !nMissing;
+  $("pl-fix").textContent = `Find missing (${nf.format(nMissing)})`;
+  $("pl-dupes").hidden = !(vp || st.view === "all");
   $("grid-view").hidden = !grid;
   $("track-table").hidden = grid;
   $("pl-back").hidden = !isGroupView();
@@ -612,7 +856,7 @@ let painted = "";
 
 function rowHtml({ t, i }: { t: Track; i: number }, k: number, cols: ColKey[], cur: Track | undefined, isCurView: boolean, draggable: boolean) {
   const playing = cur && t.path === cur.path && (isCurView || st.view === "all");
-  const cls = ["row", playing ? "playing" : "", selected.has(i) ? "sel" : "", isRemote(t) ? "remote" : ""].join(" ");
+  const cls = ["row", playing ? "playing" : "", selected.has(i) ? "sel" : "", isRemote(t) ? "remote" : "", unavailable(t) ? "missing" : ""].join(" ");
   const cells = cols
     .map((c) => {
       if (c === "n") return `<span class="n">${playing ? icons.speaker : k + 1}</span>`;
@@ -960,6 +1204,7 @@ function renderSettings() {
     const n = allTracks().length;
     html =
       `<div class="set-row"><div class="lbl"><div>Library</div><div>${n} track${n === 1 ? "" : "s"} in ${st.playlists.length} playlist${st.playlists.length === 1 ? "" : "s"}.</div></div><div style="display:flex;gap:8px"><button class="btn" data-action="addFiles">Add files</button><button class="btn" data-action="addFolder">Add folder</button></div></div>` +
+      `<div class="set-row"><div class="lbl"><div>Duplicates</div><div>Keep the best-quality copy of each song. Files on disk are not deleted.</div></div><button class="btn" data-action="dupes">Remove duplicates…</button></div>` +
       `<div class="set-row"><div class="lbl"><div>Listening history</div><div>${st.history.length} recently played track${st.history.length === 1 ? "" : "s"}.</div></div><button class="btn danger" data-action="clearHistory">Clear history</button></div>` +
       `<div class="set-row"><div class="lbl"><div>Reset Llamp</div><div>Removes playlists, history and settings. Your music files are not touched.</div></div><button class="btn danger" data-action="reset">Reset…</button></div>`;
   } else if (settingsPage === "spotify") {
@@ -1040,6 +1285,7 @@ function wireSettings() {
         return;
       }
       if (a === "spImport") return openSpotifyImport();
+      if (a === "dupes") return openSettings(false), removeDuplicates(true);
       if (a === "reset") {
         if (!act.classList.contains("confirm")) {
           act.classList.add("confirm");
@@ -1075,15 +1321,27 @@ function wireSettings() {
 async function importPlaylistFile(path: string) {
   try {
     const imp = await plFiles.import(path);
-    if (!imp.paths.length) return toast(`“${imp.name}”: none of its ${imp.missing.length} tracks were found on this computer`);
-    const tracks: Track[] = [];
-    for (let i = 0; i < imp.paths.length; i += 40) tracks.push(...(await library.readMeta(imp.paths.slice(i, i + 40))));
+    if (!imp.entries.length) return toast(`“${imp.name}” has no songs Llamp can play`);
+    const known = new Map(allTracks().map((t) => [t.path, t]));
+    const toRead = [...new Set(imp.entries.filter((e) => e.exists && !known.has(e.path)).map((e) => e.path))];
+    const metas = toRead.length ? await library.readMetaBulk(toRead) : [];
+    for (const m of metas) known.set(m.path, m);
+    st.library.push(...metas);
+    const tracks: Track[] = imp.entries.map((e) => {
+      const t = e.exists ? known.get(e.path) : undefined;
+      if (t) return t;
+      const g = guessFromName(e.path);
+      return { path: e.path, title: e.title || g.title, artist: e.artist ?? g.artist ?? null, duration: e.duration ?? null, missing: true };
+    });
     const pl: Playlist = { id: uid(), name: imp.name, tracks };
     st.playlists.push(pl);
+    libGen++;
+    rematchMissing(pl); // moved files are often still in the library
     st.view = `pl:${pl.id}`;
     save();
     renderAll();
-    toast(`Imported “${imp.name}”: ${tracks.length} track${tracks.length === 1 ? "" : "s"}${imp.missing.length ? `, ${imp.missing.length} not found` : ""}`);
+    const miss = pl.tracks.filter(unavailable).length;
+    toast(`Imported “${imp.name}”: ${nf.format(tracks.length - miss)} of ${nf.format(tracks.length)} songs found${miss ? `, ${nf.format(miss)} greyed out` : ""}`);
   } catch (e) {
     toast(`Could not import ${path.split("/").pop()}: ${e}`);
   }
@@ -1193,8 +1451,8 @@ async function importSpotifySelected() {
       const tracks: Track[] = items.map((it) => {
         const hit = local.get(matchKey(it.artist, it.title));
         total++;
-        if (hit) return matched++, hit;
-        return { path: it.uri, title: it.title, artist: it.artist, album: it.album, duration: it.duration, trackNo: it.trackNo, source: "spotify" };
+        if (hit) return matched++, { ...hit, spotifyUri: it.uri };
+        return { path: it.uri, title: it.title, artist: it.artist, album: it.album, duration: it.duration, trackNo: it.trackNo, source: "spotify", missing: true, spotifyUri: it.uri };
       });
       const existing = st.playlists.find((x) => x.spotifyId === p.id);
       if (existing) {
@@ -1202,6 +1460,7 @@ async function importSpotifySelected() {
         existing.name = p.name;
         resyncQueue(`pl:${existing.id}`);
       } else st.playlists.push({ id: uid(), name: p.name, tracks, spotifyId: p.id });
+      libGen++;
     }
     save();
     renderAll();
@@ -1454,6 +1713,50 @@ function wire() {
   };
   $("nav-lib").addEventListener("click", navClick);
   $("nav-playlists").addEventListener("click", navClick);
+  $("nav-spotify").addEventListener("click", navClick);
+  $("pl-fix").onclick = () => findMissing();
+  $("pl-dupes").onclick = () => removeDuplicates();
+
+  // Right-click a song: locate a missing file, open in Spotify, remove.
+  const ctx = $("ctx-menu");
+  let ctxRow = -1;
+  $("track-rows").addEventListener("contextmenu", (e) => {
+    const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
+    if (!r) return;
+    e.preventDefault();
+    ctxRow = +r.dataset.i!;
+    if (!selected.has(ctxRow)) selectRow(ctxRow, e);
+    const t = viewTracks()[ctxRow];
+    const pl = viewPlaylist();
+    const uri = t?.spotifyUri ?? (isRemote(t) ? t?.path : undefined);
+    const items: string[] = [];
+    if (!unavailable(t)) items.push('<button data-c="play">Play</button>');
+    if (pl && unavailable(t)) items.push('<button data-c="locate">Locate local file…</button>', '<button data-c="find">Search folder for missing songs…</button>');
+    else if (pl) items.push('<button data-c="locate">Replace with another file…</button>');
+    if (uri) items.push('<button data-c="spotify">Open in Spotify</button>');
+    if (pl || st.view === "history") items.push("<hr>", `<button data-c="remove">Remove from ${pl ? "playlist" : "history"}</button>`);
+    ctx.innerHTML = items.join("");
+    ctx.hidden = false;
+    const w = ctx.offsetWidth;
+    const h = ctx.offsetHeight;
+    ctx.style.left = `${Math.min(e.clientX, innerWidth - w - 8)}px`;
+    ctx.style.top = `${Math.min(e.clientY, innerHeight - h - 8)}px`;
+  });
+  ctx.addEventListener("click", (e) => {
+    const c = (e.target as HTMLElement).closest<HTMLElement>("[data-c]")?.dataset.c;
+    ctx.hidden = true;
+    const t = viewTracks()[ctxRow];
+    const pl = viewPlaylist();
+    if (!c || !t) return;
+    if (c === "play") playFromView(st.view, ctxRow);
+    else if (c === "locate" && pl) locateTrack(pl, ctxRow);
+    else if (c === "find") findMissing();
+    else if (c === "spotify") spotify.open(t.spotifyUri ?? t.path).catch((err) => toast(String(err)));
+    else if (c === "remove") removeSelected();
+  });
+  document.addEventListener("mousedown", (e) => {
+    if (!ctx.hidden && !(e.target as HTMLElement).closest("#ctx-menu")) ctx.hidden = true;
+  });
   $("btn-new-pl").onclick = () => {
     const p: Playlist = { id: uid(), name: `Playlist ${st.playlists.length + 1}`, tracks: [] };
     st.playlists.push(p);
@@ -1677,6 +1980,8 @@ async function loadLibraryFile() {
   if (!st.playlists.length) st.playlists.push({ id: uid(), name: "My playlist", tracks: [] });
   st.queueIndex = Math.min(st.queueIndex, st.queue.length - 1);
   libGen++;
+  // Greyed-out playlist songs that have since turned up in the library.
+  if (rematchMissing()) save();
 }
 
 async function main() {
@@ -1690,6 +1995,7 @@ async function main() {
   setupEq();
   applyVolume();
   renderAll();
+  await library.onProgress(importUpdate);
   await player.onFrame(onFrame);
   await player.onEnded(() => next(true));
   await player.onError((msg) => {

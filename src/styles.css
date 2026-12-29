@@ -327,6 +327,9 @@ select { height: 34px; min-width: 150px; padding: 0 10px; border-radius: 9px; bo
 /* ---------- Spotify ---------- */
 .badge-sp { display: inline-block; margin-left: 8px; padding: 1px 6px; border-radius: 10px; font-size: 10px; font-weight: 700; letter-spacing: 0.03em; color: #1ed760; background: rgba(30, 215, 96, 0.12); vertical-align: 1px; }
 .row.remote span:not(.n):not(.d) { color: #a9b0ba; }
+/* Songs a playlist lists but this computer doesn't have */
+.row.missing { opacity: 0.42; }
+.row.missing:hover, .row.missing.sel { opacity: 0.7; }
 .sheet.narrow { width: min(560px, 92vw); }
 .sp-list { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px; }
 .sp-item { display: flex; align-items: center; gap: 12px; padding: 8px; border-radius: 10px; cursor: pointer; }
@@ -385,3 +388,11 @@ select { height: 34px; min-width: 150px; padding: 0 10px; border-radius: 9px; bo
 .imp-stats b { color: var(--text); font-size: 15px; }
 .imp-time { font-size: 12.5px; color: var(--dim); min-height: 16px; }
 .progress-sheet .btn { align-self: center; margin-top: 6px; }
+
+.ask-btns { display: flex; justify-content: center; gap: 10px; margin-top: 8px; }
+.imp-phase b { color: var(--text); }
+.ctx-menu { position: fixed; z-index: 60; min-width: 210px; padding: 6px; background: var(--panel-2); border: 1px solid #343a44; border-radius: 10px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55); }
+.ctx-menu button { display: block; width: 100%; text-align: left; padding: 8px 10px; border-radius: 7px; font-size: 13px; color: var(--text); }
+.ctx-menu button:hover { background: var(--raise); }
+.ctx-menu hr { border: 0; border-top: 1px solid var(--line); margin: 5px 4px; }
+.nav .missing-count { font-size: 10.5px; color: var(--dim); }

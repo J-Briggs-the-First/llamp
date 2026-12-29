@@ -1,6 +1,6 @@
 [package]
 name = "llamp"
-version = "0.5.0"
+version = "0.6.0"
 description = "Llamp: a modern, skinnable music player"
 authors = ["J Briggs"]
 edition = "2024"

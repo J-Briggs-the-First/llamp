@@ -142,6 +142,7 @@ async fn library_scan_bulk(app: AppHandle, paths: Vec<String>) -> Vec<String> {
 #[tauri::command]
 async fn library_read_meta_bulk(app: AppHandle, paths: Vec<String>) -> Vec<TrackMeta> {
     let cancel = app.state::<ImportCancel>().0.clone();
+    cancel.store(false, Ordering::Relaxed);
     tauri::async_runtime::spawn_blocking(move || {
         library::read_meta_bulk(paths, cancel, |p| {
             let _ = app.emit("library://progress", p);

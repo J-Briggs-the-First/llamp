@@ -68,6 +68,8 @@
         <nav class="nav" id="nav-lib"></nav>
         <h3 class="pl-head">Your playlists</h3>
         <nav class="nav playlists" id="nav-playlists"></nav>
+        <h3 class="pl-head" id="sp-head" hidden>Your Spotify playlists</h3>
+        <nav class="nav playlists" id="nav-spotify" hidden></nav>
         <div class="sidebar-foot">
           <button class="ghost" id="btn-new-pl" title="New playlist"><span class="ico" id="ico-new"></span><span class="lbl">New playlist</span></button>
           <button class="ghost" id="btn-import-pl" title="Import playlist (M3U, PLS, XSPF)"><span class="ico" id="ico-import"></span><span class="lbl">Import playlist</span></button>
@@ -120,6 +122,8 @@
               <div class="muted" id="pl-info"></div>
             </div>
             <div class="spacer"></div>
+            <button class="btn small" id="pl-fix" hidden title="Look for the greyed-out songs in your library, or in a folder you choose">Find missing</button>
+            <button class="btn small" id="pl-dupes" hidden title="Keep one copy of each song">Remove duplicates</button>
             <button class="btn small" id="pl-export" title="Save this playlist as an M3U8 file">Export</button>
           </div>
           <div class="table" id="track-table" tabindex="0">
@@ -196,6 +200,15 @@
         <button class="btn" id="imp-cancel">Cancel</button>
       </div>
     </div>
+    <!-- Confirmation -->
+    <div class="modal" id="ask-modal" hidden>
+      <div class="sheet progress-sheet" role="alertdialog" aria-modal="true" aria-labelledby="ask-title">
+        <h2 id="ask-title"></h2>
+        <div class="imp-phase" id="ask-body"></div>
+        <div class="ask-btns"><button class="btn" id="ask-no">Cancel</button><button class="btn primary" id="ask-yes">OK</button></div>
+      </div>
+    </div>
+    <div class="ctx-menu" id="ctx-menu" hidden></div>
     <div class="toast" id="toast"></div>
   </body>
 </html>

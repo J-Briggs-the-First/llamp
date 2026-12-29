@@ -19,11 +19,15 @@ macOS, Android and iOS later from the same codebase.
 - Songs, Albums and Artists views (artists use their album art), History and Up next, status bar
 - Large collections: Add folder scans and reads tags on all CPU cores with a progress window
   (percentage, songs added, time left, Cancel). Lists draw only the rows on screen, so 150,000 songs scroll smoothly
+- No duplicates: a song already in the library (same file, or same artist, title, album and length) is not added
+  again, and the better-quality copy wins. Remove duplicates (Songs view, a playlist, or Settings › Library) cleans up the rest
+- Imported playlists keep songs that aren't on this computer, greyed out. Right-click to locate the file, or use
+  Find missing; they are also matched automatically whenever new music is added
 - Sortable columns (click a title: ascending, descending, off) and a column picker (⋮) with Track, Bitrate,
   Sample rate, Format and File
 - Settings (gear, top left or Ctrl+,): accent colour, layout, seek step, resume, history, reset
 - Playlist files: import M3U, M3U8, PLS and XSPF (button, drag and drop or `llamp list.m3u8`); export as M3U8
-- Spotify playlist import (Settings › Spotify): sign in with your own Spotify app's Client ID (PKCE, no secret). Tracks are matched to local files; the rest open in Spotify
+- Spotify playlist import (Settings › Spotify): sign in with your own Spotify app's Client ID (PKCE, no secret). Imported playlists appear under Your Spotify playlists; tracks are matched to local files, the rest are greyed out and open in Spotify
 - Custom title bar with settings; collapse buttons inside each sidebar (Ctrl+B left, Ctrl+Shift+B right); play / pause always in the centre
 - MPRIS: media keys, desktop media widgets and controllers such as Empress
 - Open with: `llamp song.mp3 ~/Music/Album` adds and plays them
