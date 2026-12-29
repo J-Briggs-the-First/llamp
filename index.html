@@ -10,41 +10,49 @@
   </head>
   <body>
     <div class="app">
-      <!-- Top bar: brand, now playing, transport, search -->
+      <!-- Top bar: lines up with the three columns below it -->
       <header class="topbar">
-        <div class="brand"><div class="halo"><canvas id="halo"></canvas><img src="/logo.svg" alt="Llamp" /></div><span>llamp</span></div>
+        <div class="top-left">
+          <button class="icon small" id="btn-settings" title="Settings (Ctrl+,)" aria-label="Settings"></button>
+          <div class="brand"><img src="/logo.svg" alt="" /><span>llamp</span></div>
+        </div>
 
-        <section class="nowcard" aria-label="Now playing">
-          <img class="art" id="np-art" alt="" />
-          <button class="clock" id="np-time" title="Click to toggle elapsed / remaining">0:00</button>
-          <div class="np-meta">
-            <div class="np-title" id="np-title">Nothing playing</div>
-            <div class="np-sub"><span id="np-artist">Drop music here to start</span><span class="np-tech" id="np-tech"></span></div>
-            <input type="range" class="seek" id="seek" min="0" max="1000" value="0" aria-label="Seek" />
+        <div class="top-center">
+          <section class="nowcard" aria-label="Now playing">
+            <img class="art" id="np-art" alt="" />
+            <button class="clock" id="np-time" title="Click to toggle elapsed / remaining">0:00</button>
+            <div class="np-meta">
+              <div class="np-title" id="np-title">Nothing playing</div>
+              <div class="np-sub"><span id="np-artist">Drop music here to start</span><span class="np-tech" id="np-tech"></span></div>
+              <input type="range" class="seek" id="seek" min="0" max="1000" value="0" aria-label="Seek" />
+            </div>
+            <div class="miniviz"><canvas id="miniviz"></canvas></div>
+          </section>
+
+          <div class="transport">
+            <button class="icon toggle" id="btn-shuffle" title="Shuffle (S)"></button>
+            <button class="icon" id="btn-prev" title="Previous (Z)"></button>
+            <button class="icon play" id="btn-play" title="Play / Pause (X / C)"></button>
+            <button class="icon" id="btn-next" title="Next (B)"></button>
+            <button class="icon toggle" id="btn-repeat" title="Repeat (R)"></button>
           </div>
-          <div class="miniviz"><canvas id="miniviz"></canvas></div>
-        </section>
 
-        <div class="transport">
-          <button class="icon toggle" id="btn-shuffle" title="Shuffle (S)"></button>
-          <button class="icon" id="btn-prev" title="Previous (Z)"></button>
-          <button class="icon play" id="btn-play" title="Play / Pause (X / C)"></button>
-          <button class="icon" id="btn-next" title="Next (B)"></button>
-          <button class="icon toggle" id="btn-repeat" title="Repeat (R)"></button>
-          <button class="icon small" id="btn-stop" title="Stop (V)"></button>
+          <div class="top-tools">
+            <button class="icon small" id="btn-stop" title="Stop (V)"></button>
+            <button class="eq-btn" id="btn-eq" title="Equalizer (E)">EQ</button>
+            <div class="volume">
+              <button class="icon small" id="btn-mute" title="Mute"></button>
+              <input type="range" id="volume" min="0" max="100" value="80" aria-label="Volume" />
+            </div>
+          </div>
         </div>
 
-        <button class="eq-btn" id="btn-eq" title="Equalizer (E)">EQ</button>
-
-        <div class="volume">
-          <button class="icon small" id="btn-mute" title="Mute"></button>
-          <input type="range" id="volume" min="0" max="100" value="80" aria-label="Volume" />
+        <div class="top-right">
+          <label class="search">
+            <span class="search-ico" id="search-ico"></span>
+            <input id="search" type="search" placeholder="Search your library (J)" />
+          </label>
         </div>
-
-        <label class="search">
-          <span class="search-ico" id="search-ico"></span>
-          <input id="search" type="search" placeholder="Search playlist (J)" />
-        </label>
       </header>
 
       <!-- Left: library and playlists -->
@@ -98,6 +106,7 @@
           <div class="list-head">
             <img class="art" id="pl-art" alt="" />
             <div>
+              <button class="back" id="pl-back" hidden>‹ Back</button>
               <h2 id="pl-name" spellcheck="false">Playlist</h2>
               <div class="muted" id="pl-info"></div>
             </div>
@@ -110,14 +119,15 @@
               <p>Drag files or folders here, or use <b>Add files</b>.</p>
             </div>
           </div>
+          <div class="grid-view" id="grid-view" hidden></div>
         </section>
       </main>
 
       <!-- Right: up next, history, now playing art -->
       <aside class="rightbar">
         <div class="tabs" id="right-tabs">
-          <button data-tab="next" class="active">Up next</button>
-          <button data-tab="history">History</button>
+          <button data-tab="history" class="active">History</button>
+          <button data-tab="next">Up next</button>
         </div>
         <div class="side-list" id="side-list"></div>
         <h3>Now playing</h3>
@@ -127,6 +137,24 @@
           <div class="muted" id="np-big-artist"></div>
         </div>
       </aside>
+      <footer class="statusbar">
+        <span id="status-left">Llamp</span>
+        <span id="status-right"></span>
+      </footer>
+    </div>
+
+    <!-- Settings -->
+    <div class="modal" id="settings" hidden>
+      <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="sheet-head">
+          <h2 id="settings-title">Settings</h2>
+          <button class="icon small" id="settings-close" title="Close (Esc)" aria-label="Close"></button>
+        </div>
+        <div class="sheet-body">
+          <nav class="sheet-nav" id="settings-nav"></nav>
+          <div class="sheet-pages" id="settings-pages"></div>
+        </div>
+      </div>
     </div>
     <div class="toast" id="toast"></div>
   </body>

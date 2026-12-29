@@ -15,7 +15,10 @@ macOS, Android and iOS later from the same codebase.
   rename (double-click the title), delete, search, multi-select (Ctrl/Shift), Delete to remove
 - Shuffle, repeat all / one, elapsed or remaining time (click the clock), Up next and History
 - GPU visualizer (WebGL2): Spectrum, Halo and Scope modes, plus a mini meter in the now-playing card
-- Cover art from tags or `cover.jpg` / `folder.jpg`, bitrate and sample rate display
+- Cover art from tags or `cover.jpg` / `folder.jpg`; tracks without art get a generated cover
+- Songs, Albums and Artists views, History and Up next, status bar
+- Settings (gear, top left or Ctrl+,): accent colour, layout, seek step, resume, history, reset
+- MPRIS: media keys, desktop media widgets and controllers such as Empress
 - Open with: `llamp song.mp3 ~/Music/Album` adds and plays them
 - Everything is remembered between launches (playlists, EQ, volume, view)
 
@@ -29,6 +32,7 @@ macOS, Android and iOS later from the same codebase.
 | ← / → | Seek 5 s | ↑ / ↓ | Volume |
 | J | Search | L or Ctrl+O | Add files |
 | E | Show / hide equalizer | Double-click | Play track |
+| Ctrl+, | Settings | | |
 | Enter | Play selected | Delete | Remove selected |
 
 ## Build on Ubuntu

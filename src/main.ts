@@ -4,6 +4,7 @@ import { player, library, media, AUDIO_EXTS, type Track, type Frame, type EqSett
 import { icons } from "./icons";
 import { BAND_LABELS, BUILTIN_PRESETS, QUICK_SHAPES } from "./presets";
 import { Visualizer, VIZ_MODES, type VizMode } from "./visualizer";
+import { genericCover, trackFallback } from "./covers";
 
 // ---------------------------------------------------------------------------
 // State
@@ -15,7 +16,17 @@ interface Playlist {
   tracks: Track[];
 }
 
-type ViewKey = "all" | "history" | `pl:${string}`;
+type ViewKey = "all" | "history" | "albums" | "artists" | `pl:${string}` | `album:${string}` | `artist:${string}`;
+type Accent = "orange" | "gold" | "teal" | "violet";
+
+interface Settings {
+  accent: Accent;
+  seekStep: number;
+  resume: boolean;
+  showRight: boolean;
+  miniMeter: boolean;
+  footer: boolean;
+}
 type Repeat = "off" | "all" | "one";
 
 interface Persisted {
@@ -36,9 +47,11 @@ interface Persisted {
   eqPanel: boolean;
   timeRemaining: boolean;
   uiVersion?: number;
+  settings: Settings;
 }
 
 const STORE_KEY = "llamp.state.v1";
+const APP_VERSION = "0.3.0";
 const uid = () => Math.random().toString(36).slice(2, 10);
 
 function defaults(): Persisted {
@@ -61,6 +74,7 @@ function defaults(): Persisted {
     eqPanel: false,
     timeRemaining: false,
     uiVersion: 2,
+    settings: { accent: "orange", seekStep: 5, resume: true, showRight: true, miniMeter: true, footer: true },
   };
 }
 
@@ -68,7 +82,9 @@ function loadState(): Persisted {
   try {
     const raw = localStorage.getItem(STORE_KEY);
     if (raw) {
-      const s: Persisted = { ...defaults(), ...JSON.parse(raw) };
+      const d = defaults();
+      const s: Persisted = { ...d, ...JSON.parse(raw) };
+      s.settings = { ...d.settings, ...(s.settings ?? {}) };
       // v2: the equalizer starts hidden so the playlist is the focus.
       if ((s.uiVersion ?? 1) < 2) Object.assign(s, { eqPanel: false, uiVersion: 2 });
       return s;
@@ -135,6 +151,11 @@ async function getCover(path: string): Promise<string | null> {
   return c;
 }
 
+/** Real artwork when the file has some, otherwise a generated cover. */
+async function coverFor(t: Track): Promise<string> {
+  return (await getCover(t.path)) ?? trackFallback(t);
+}
+
 // ---------------------------------------------------------------------------
 // Views and queue
 // ---------------------------------------------------------------------------
@@ -142,20 +163,67 @@ async function getCover(path: string): Promise<string | null> {
 const playlistById = (id: string) => st.playlists.find((p) => p.id === id);
 const viewPlaylist = (v: ViewKey = st.view) => (v.startsWith("pl:") ? playlistById(v.slice(3)) : undefined);
 
+function allTracks(): Track[] {
+  const seen = new Set<string>();
+  const out: Track[] = [];
+  for (const p of st.playlists) for (const t of p.tracks) if (!seen.has(t.path)) (seen.add(t.path), out.push(t));
+  return out;
+}
+
+interface Group {
+  key: string;
+  name: string;
+  sub: string;
+  tracks: Track[];
+}
+
+const UNKNOWN_ALBUM = "Unknown album";
+const UNKNOWN_ARTIST = "Unknown artist";
+
+function groups(kind: "album" | "artist"): Group[] {
+  const map = new Map<string, Group>();
+  for (const t of allTracks()) {
+    const name = (kind === "album" ? t.album : t.artist)?.trim() || (kind === "album" ? UNKNOWN_ALBUM : UNKNOWN_ARTIST);
+    const key = name.toLowerCase();
+    let g = map.get(key);
+    if (!g) map.set(key, (g = { key, name, sub: "", tracks: [] }));
+    g.tracks.push(t);
+  }
+  const out = [...map.values()];
+  for (const g of out) {
+    if (kind === "album") {
+      g.tracks.sort((a, b) => (a.trackNo ?? 999) - (b.trackNo ?? 999) || a.path.localeCompare(b.path));
+      g.sub = g.tracks.find((t) => t.artist)?.artist ?? UNKNOWN_ARTIST;
+    } else {
+      const albums = new Set(g.tracks.map((t) => t.album).filter(Boolean));
+      g.sub = `${albums.size || 1} album${albums.size > 1 ? "s" : ""} · ${g.tracks.length} track${g.tracks.length > 1 ? "s" : ""}`;
+      g.tracks.sort((a, b) => (a.album ?? "").localeCompare(b.album ?? "") || (a.trackNo ?? 999) - (b.trackNo ?? 999));
+    }
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+const groupFor = (v: ViewKey) => {
+  const [kind, key] = v.split(/:(.*)/s) as ["album" | "artist", string];
+  return groups(kind).find((g) => g.key === key);
+};
+const isGridView = (v: ViewKey = st.view) => v === "albums" || v === "artists";
+const isGroupView = (v: ViewKey = st.view) => v.startsWith("album:") || v.startsWith("artist:");
+
 function viewTracks(v: ViewKey = st.view): Track[] {
   if (v === "history") return st.history;
-  if (v === "all") {
-    const seen = new Set<string>();
-    const out: Track[] = [];
-    for (const p of st.playlists) for (const t of p.tracks) if (!seen.has(t.path)) (seen.add(t.path), out.push(t));
-    return out;
-  }
+  if (v === "all") return allTracks();
+  if (isGridView(v)) return [];
+  if (isGroupView(v)) return groupFor(v)?.tracks ?? [];
   return viewPlaylist(v)?.tracks ?? [];
 }
 
 function viewName(v: ViewKey) {
   if (v === "all") return "All tracks";
   if (v === "history") return "Recently played";
+  if (v === "albums") return "Albums";
+  if (v === "artists") return "Artists";
+  if (isGroupView(v)) return groupFor(v)?.name ?? "";
   return viewPlaylist(v)?.name ?? "Playlist";
 }
 
@@ -278,11 +346,13 @@ async function addFolderDialog() {
 function renderNav() {
   const lib = $("nav-lib");
   const libItems: [ViewKey, string, string, number][] = [
-    ["all", "All tracks", icons.music, viewTracks("all").length],
+    ["all", "Songs", icons.music, viewTracks("all").length],
+    ["albums", "Albums", icons.disc, groups("album").length],
+    ["artists", "Artists", icons.user, groups("artist").length],
     ["history", "Recently played", icons.history, st.history.length],
   ];
   lib.innerHTML = libItems
-    .map(([k, name, ico, n]) => `<button data-view="${k}" class="${st.view === k ? "active" : ""}">${ico}<span class="name">${name}</span><span class="count">${n || ""}</span></button>`)
+    .map(([k, name, ico, n]) => `<button data-view="${k}" class="${st.view === k || (k === "albums" && st.view.startsWith("album:")) || (k === "artists" && st.view.startsWith("artist:")) ? "active" : ""}">${ico}<span class="name">${name}</span><span class="count">${n || ""}</span></button>`)
     .join("");
   $("nav-playlists").innerHTML = st.playlists
     .map((p) => {
@@ -302,7 +372,39 @@ function filtered(): { t: Track; i: number }[] {
   return all.filter(({ t }) => `${t.title} ${t.artist ?? ""} ${t.album ?? ""}`.toLowerCase().includes(q));
 }
 
+function renderGrid() {
+  const grid = $("grid-view");
+  const kind = st.view === "albums" ? "album" : "artist";
+  let gs = groups(kind);
+  if (search) {
+    const q = search.toLowerCase();
+    gs = gs.filter((g) => `${g.name} ${g.sub}`.toLowerCase().includes(q));
+  }
+  grid.innerHTML = gs
+    .map((g, i) => {
+      const img = kind === "artist" ? genericCover(`artist:${g.key}`, g.name, true) : trackFallback(g.tracks[0]);
+      return `<button class="card ${kind === "artist" ? "round" : ""}" data-open="${kind}:${esc(g.key)}"><img data-i="${i}" src="${img}" alt=""><span class="t1">${esc(g.name)}</span><span class="t2">${esc(g.sub)}</span></button>`;
+    })
+    .join("");
+  if (kind === "album")
+    grid.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
+      const g = gs[+img.dataset.i!];
+      getCover(g.tracks[0].path).then((c) => c && (img.src = c));
+    });
+  $("pl-info").textContent = `${gs.length} ${kind === "album" ? "album" : "artist"}${gs.length === 1 ? "" : "s"}`;
+}
+
 function renderRows() {
+  const grid = isGridView();
+  $("grid-view").hidden = !grid;
+  $("track-table").hidden = grid;
+  $("pl-back").hidden = !isGroupView();
+  if (grid) {
+    $("pl-name").textContent = viewName(st.view);
+    $<HTMLImageElement>("pl-art").src = genericCover(st.view, viewName(st.view));
+    renderGrid();
+    return;
+  }
   const rows = filtered();
   const cur = current();
   const isCurView = st.queueSource === st.view || (!st.queueSource && st.view === "history");
@@ -323,8 +425,8 @@ function renderRows() {
   name.title = viewPlaylist() ? "Double-click to rename" : "";
   const first = tracks[0];
   const art = $<HTMLImageElement>("pl-art");
-  if (first) getCover(first.path).then((c) => (art.src = c ?? ""));
-  else art.removeAttribute("src");
+  if (first) coverFor(first).then((c) => (art.src = c));
+  else art.src = genericCover(st.view, viewName(st.view));
 }
 
 async function renderNowPlaying() {
@@ -336,15 +438,23 @@ async function renderNowPlaying() {
   $("np-big-title").textContent = t?.title ?? "—";
   $("np-big-artist").textContent = [t?.artist, t?.album].filter(Boolean).join(" · ");
   document.title = t ? `${t.title}${t.artist ? " – " + t.artist : ""} · Llamp` : "Llamp";
-  const cover = t ? await getCover(t.path) : null;
+  const cover = t ? await coverFor(t) : null;
   for (const id of ["np-art", "np-big-art"]) {
     const img = $<HTMLImageElement>(id);
     if (cover) img.src = cover;
     else img.removeAttribute("src");
   }
+  renderStatus();
 }
 
-let rightTab: "next" | "history" = "next";
+let rightTab: "next" | "history" = "history";
+
+function renderStatus() {
+  const t = current();
+  $("status-left").textContent = t ? [t.title, t.artist].filter(Boolean).join(" · ") : "Llamp";
+  const n = allTracks().length;
+  $("status-right").textContent = `${n} track${n === 1 ? "" : "s"} in library · Llamp ${APP_VERSION}`;
+}
 function renderSide() {
   const list = $("side-list");
   let items: { t: Track; action: string }[] = [];
@@ -362,14 +472,14 @@ function renderSide() {
   list.innerHTML = items
     .map(
       ({ t, action }) =>
-        `<div class="side-item" data-act="${action}"><div class="thumb" data-cover="${esc(t.path)}">♪</div><div class="t"><div>${esc(t.title)}</div><div>${esc(t.artist ?? "")}</div></div></div>`
+        `<div class="side-item" data-act="${action}"><div class="thumb" data-cover="${esc(t.path)}"><img src="${trackFallback(t)}" alt=""></div><div class="t"><div>${esc(t.title)}</div><div>${esc(t.artist ?? "")}</div></div></div>`
     )
     .join("");
   // Load thumbnails lazily for the first few entries.
   list.querySelectorAll<HTMLElement>(".thumb").forEach((el, i) => {
-    if (i > 14) return;
+    if (i > 24) return;
     getCover(el.dataset.cover!).then((c) => {
-      if (c) el.innerHTML = `<img src="${c}" alt="">`;
+      if (c) el.querySelector("img")!.src = c;
     });
   });
 }
@@ -390,6 +500,7 @@ function renderToggles() {
 }
 
 function renderAll() {
+  renderStatus();
   renderNav();
   renderRows();
   renderSide();
@@ -546,11 +657,159 @@ function setupEq() {
   pushEq();
 }
 
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+const ACCENTS: Record<Accent, { label: string; a: string; b: string; soft: string; pal: number[]; mini: [string, string] }> = {
+  orange: { label: "Ember", a: "#ff6a1f", b: "#ffb547", soft: "rgba(255,106,31,.14)", pal: [0.95, 0.25, 0.06, 1, 0.48, 0.12, 1, 0.8, 0.35], mini: ["#ff5a1f", "#ff7a2a"] },
+  gold: { label: "Gold", a: "#f2a81d", b: "#ffe08a", soft: "rgba(242,168,29,.15)", pal: [0.79, 0.47, 0.05, 0.97, 0.72, 0.19, 1, 0.92, 0.63], mini: ["#e0960f", "#f7b731"] },
+  teal: { label: "Lagoon", a: "#1fb5a8", b: "#7fe3d6", soft: "rgba(31,181,168,.15)", pal: [0.05, 0.42, 0.48, 0.12, 0.71, 0.66, 0.6, 0.95, 0.88], mini: ["#169a8f", "#2fc7b9"] },
+  violet: { label: "Neon", a: "#9b5cff", b: "#d3b3ff", soft: "rgba(155,92,255,.16)", pal: [0.35, 0.18, 0.75, 0.61, 0.36, 1, 0.88, 0.75, 1], mini: ["#8447f0", "#a874ff"] },
+};
+
+function applySettings() {
+  const cfg = st.settings;
+  const acc = ACCENTS[cfg.accent] ?? ACCENTS.orange;
+  const root = document.documentElement.style;
+  root.setProperty("--accent", acc.a);
+  root.setProperty("--accent-2", acc.b);
+  root.setProperty("--accent-soft", acc.soft);
+  viz.palette = new Float32Array(acc.pal);
+  viz.miniColors = acc.mini;
+  viz.showMini = cfg.miniMeter;
+  document.querySelector(".miniviz")!.toggleAttribute("hidden", !cfg.miniMeter);
+  const app = document.querySelector(".app")!;
+  app.classList.toggle("no-right", !cfg.showRight);
+  app.classList.toggle("no-foot", !cfg.footer);
+}
+
+type SettingsPage = "appearance" | "playback" | "library" | "keys" | "about";
+let settingsPage: SettingsPage = "appearance";
+
+const toggleRow = (key: string, title: string, desc: string, on: boolean) =>
+  `<div class="set-row"><div class="lbl"><div>${title}</div><div>${desc}</div></div><button class="switch ${on ? "on" : ""}" data-toggle="${key}" role="switch" aria-checked="${on}" aria-label="${title}"></button></div>`;
+
+function renderSettings() {
+  const pages: [SettingsPage, string][] = [
+    ["appearance", "Appearance"],
+    ["playback", "Playback"],
+    ["library", "Library"],
+    ["keys", "Keyboard"],
+    ["about", "About"],
+  ];
+  $("settings-nav").innerHTML = pages.map(([k, l]) => `<button data-page="${k}" class="${settingsPage === k ? "active" : ""}">${l}</button>`).join("");
+  const c = st.settings;
+  let html = "";
+  if (settingsPage === "appearance") {
+    html =
+      `<div class="set-row"><div class="lbl"><div>Accent colour</div><div>Used for highlights, sliders and the visualizer.</div></div><div class="swatches">${(Object.keys(ACCENTS) as Accent[])
+        .map((k) => `<button data-accent="${k}" class="${c.accent === k ? "on" : ""}" title="${ACCENTS[k].label}" style="background:linear-gradient(135deg,${ACCENTS[k].b},${ACCENTS[k].a})"></button>`)
+        .join("")}</div></div>` +
+      toggleRow("vizOn", "Visualizer panel", "Show the visualizer above the playlist.", st.vizOn) +
+      toggleRow("miniMeter", "Mini meter", "Small level meter in the now-playing card.", c.miniMeter) +
+      toggleRow("showRight", "History and now playing column", "The column on the right of the window.", c.showRight) +
+      toggleRow("footer", "Status bar", "Thin bar along the bottom of the window.", c.footer) +
+      `<div class="set-row"><div class="lbl"><div>Visualizer style</div><div>Double-click the visualizer to cycle styles.</div></div><select data-select="vizMode">${VIZ_MODES.map((m) => `<option value="${m.id}" ${viz.mode === m.id ? "selected" : ""}>${m.label}</option>`).join("")}</select></div>`;
+  } else if (settingsPage === "playback") {
+    html =
+      `<div class="set-row"><div class="lbl"><div>Seek step</div><div>How far the ← and → keys jump.</div></div><select data-select="seekStep">${[5, 10, 15, 30]
+        .map((n) => `<option value="${n}" ${c.seekStep === n ? "selected" : ""}>${n} seconds</option>`)
+        .join("")}</select></div>` +
+      toggleRow("resume", "Resume last track on start", "Reopen where you left off, paused.", c.resume) +
+      toggleRow("timeRemaining", "Show remaining time", "The big clock counts down instead of up.", st.timeRemaining) +
+      toggleRow("eqEnabled", "Equalizer on", "Apply the equalizer to playback. Open it with E.", st.eq.enabled);
+  } else if (settingsPage === "library") {
+    const n = allTracks().length;
+    html =
+      `<div class="set-row"><div class="lbl"><div>Library</div><div>${n} track${n === 1 ? "" : "s"} in ${st.playlists.length} playlist${st.playlists.length === 1 ? "" : "s"}.</div></div><div style="display:flex;gap:8px"><button class="btn" data-action="addFiles">Add files</button><button class="btn" data-action="addFolder">Add folder</button></div></div>` +
+      `<div class="set-row"><div class="lbl"><div>Listening history</div><div>${st.history.length} recently played track${st.history.length === 1 ? "" : "s"}.</div></div><button class="btn danger" data-action="clearHistory">Clear history</button></div>` +
+      `<div class="set-row"><div class="lbl"><div>Reset Llamp</div><div>Removes playlists, history and settings. Your music files are not touched.</div></div><button class="btn danger" data-action="reset">Reset…</button></div>`;
+  } else if (settingsPage === "keys") {
+    const keys: [string, string][] = [
+      ["Z", "Previous"], ["X", "Play / restart"], ["C or Space", "Pause / resume"], ["V", "Stop"], ["B", "Next"],
+      ["S", "Shuffle"], ["R", "Repeat"], ["E", "Equalizer"], ["J", "Search"], ["L or Ctrl+O", "Add files"],
+      ["← / →", `Seek ${c.seekStep} s`], ["↑ / ↓", "Volume"], ["Enter", "Play selected"], ["Delete", "Remove selected"],
+      ["Ctrl+,", "Settings"], ["Media keys", "Work system-wide through MPRIS"],
+    ];
+    html = `<div class="keys">${keys.map(([k, d]) => `<kbd>${k}</kbd><span>${d}</span>`).join("")}</div>`;
+  } else {
+    html = `<div class="about"><img src="/logo.svg" alt=""><div><h3 style="margin:0 0 4px;text-transform:none;letter-spacing:0;font-size:18px">Llamp ${APP_VERSION}</h3><div class="muted">A modern, skinnable music player. Rust audio engine, TypeScript interface, built with Tauri.</div></div></div>`;
+  }
+  $("settings-pages").innerHTML = html;
+}
+
+function openSettings(open = true) {
+  $("settings").hidden = !open;
+  if (open) renderSettings();
+}
+
+function wireSettings() {
+  $("btn-settings").innerHTML = icons.gear;
+  $("settings-close").innerHTML = icons.x;
+  $("btn-settings").onclick = () => openSettings(true);
+  $("settings-close").onclick = () => openSettings(false);
+  $("settings").addEventListener("click", (e) => {
+    if (e.target === $("settings")) openSettings(false);
+  });
+  $("settings-nav").addEventListener("click", (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLElement>("[data-page]");
+    if (!b) return;
+    settingsPage = b.dataset.page as SettingsPage;
+    renderSettings();
+  });
+  const pages = $("settings-pages");
+  pages.addEventListener("click", (e) => {
+    const el = e.target as HTMLElement;
+    const acc = el.closest<HTMLElement>("[data-accent]");
+    const tog = el.closest<HTMLElement>("[data-toggle]");
+    const act = el.closest<HTMLElement>("[data-action]");
+    if (acc) st.settings.accent = acc.dataset.accent as Accent;
+    else if (tog) {
+      const k = tog.dataset.toggle!;
+      if (k === "vizOn") (st.vizOn = !st.vizOn), (viz.enabled = st.vizOn);
+      else if (k === "timeRemaining") st.timeRemaining = !st.timeRemaining;
+      else if (k === "eqEnabled") $("eq-on").click();
+      else (st.settings as unknown as Record<string, boolean>)[k] = !(st.settings as unknown as Record<string, boolean>)[k];
+    } else if (act) {
+      const a = act.dataset.action;
+      if (a === "addFiles") addFilesDialog();
+      if (a === "addFolder") addFolderDialog();
+      if (a === "clearHistory") (st.history = []), toast("History cleared");
+      if (a === "reset") {
+        if (!act.classList.contains("confirm")) {
+          act.classList.add("confirm");
+          act.textContent = "Click again to reset";
+          return;
+        }
+        localStorage.removeItem(STORE_KEY);
+        location.reload();
+        return;
+      }
+    } else return;
+    save();
+    applySettings();
+    renderAll();
+    renderSettings();
+  });
+  pages.addEventListener("change", (e) => {
+    const sel = (e.target as HTMLElement).closest<HTMLSelectElement>("[data-select]");
+    if (!sel) return;
+    if (sel.dataset.select === "seekStep") st.settings.seekStep = +sel.value;
+    if (sel.dataset.select === "vizMode") {
+      viz.mode = st.vizMode = sel.value as VizMode;
+      renderVizModes();
+    }
+    save();
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Wiring
 // ---------------------------------------------------------------------------
 
-const viz = new Visualizer($<HTMLCanvasElement>("viz"), $<HTMLCanvasElement>("miniviz"), $<HTMLCanvasElement>("halo"));
+const viz = new Visualizer($<HTMLCanvasElement>("viz"), $<HTMLCanvasElement>("miniviz"));
 viz.mode = st.vizMode;
 viz.enabled = st.vizOn;
 
@@ -748,6 +1007,11 @@ function wire() {
   $("btn-add-files").onclick = () => addFilesDialog();
   $("btn-add-folder").onclick = () => addFolderDialog();
   $("pl-name").addEventListener("dblclick", startRename);
+  $("pl-back").onclick = () => switchView(st.view.startsWith("album:") ? "albums" : "artists");
+  $("grid-view").addEventListener("click", (e) => {
+    const c = (e.target as HTMLElement).closest<HTMLElement>("[data-open]");
+    if (c) switchView(c.dataset.open as ViewKey);
+  });
 
   // Track table
   const rows = $("track-rows");
@@ -842,6 +1106,11 @@ function wire() {
   // Classic keyboard shortcuts: Z X C V B.
   document.addEventListener("keydown", (e) => {
     const tgt = e.target as HTMLElement;
+    if (e.ctrlKey && e.key === ",") return (e.preventDefault(), openSettings(!!$("settings").hidden));
+    if (!$("settings").hidden) {
+      if (e.key === "Escape") openSettings(false);
+      return;
+    }
     if (tgt.matches("input[type=search], input[type=text], [contenteditable=true]")) {
       if (e.key === "Escape") tgt.blur();
       return;
@@ -866,8 +1135,8 @@ function wire() {
       case "r": $("btn-repeat").click(); break;
       case "l": addFilesDialog(); break;
       case "j": e.preventDefault(); $("search").focus(); break;
-      case "arrowleft": player.seek(Math.max(0, position - 5)); break;
-      case "arrowright": player.seek(position + 5); break;
+      case "arrowleft": player.seek(Math.max(0, position - st.settings.seekStep)); break;
+      case "arrowright": player.seek(position + st.settings.seekStep); break;
       case "arrowup": e.preventDefault(); st.volume = Math.min(1, st.volume + 0.05); applyVolume(); break;
       case "arrowdown": e.preventDefault(); st.volume = Math.max(0, st.volume - 0.05); applyVolume(); break;
       case "delete": removeSelected(); break;
@@ -888,6 +1157,8 @@ function wire() {
 
 async function main() {
   wire();
+  wireSettings();
+  applySettings();
   setupEq();
   applyVolume();
   renderAll();
@@ -921,7 +1192,7 @@ async function main() {
     if (pl.tracks.length > start) return playFromView(`pl:${pl.id}`, start);
   }
   // Restore the last track without auto-playing.
-  if (current()) {
+  if (current() && st.settings.resume) {
     await player.load(current()!.path, false);
     media.setTrack(current()!).catch(() => {});
     renderNowPlaying();

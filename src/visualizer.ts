@@ -22,6 +22,7 @@ uniform vec2 u_res;
 uniform float u_time;
 uniform float u_bass;
 uniform int u_mode;
+uniform vec3 u_pal[3];
 out vec4 o;
 
 float spec(int i){ return texelFetch(u_data, ivec2(clamp(i,0,63),0), 0).r; }
@@ -35,9 +36,9 @@ float wave(float x){
 }
 vec3 pal(float t){
   t = clamp(t, 0.0, 1.0);
-  vec3 a = vec3(0.95, 0.25, 0.06);
-  vec3 b = vec3(1.0, 0.48, 0.12);
-  vec3 c = vec3(1.0, 0.80, 0.35);
+  vec3 a = u_pal[0];
+  vec3 b = u_pal[1];
+  vec3 c = u_pal[2];
   return t < 0.5 ? mix(a, b, t * 2.0) : mix(b, c, t * 2.0 - 1.0);
 }
 
@@ -123,9 +124,13 @@ export class Visualizer {
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
   private start = performance.now();
   mode: VizMode = "spectrum";
+  /** Three gradient stops (low, mid, high), RGB 0..1. */
+  palette = new Float32Array([0.95, 0.25, 0.06, 1.0, 0.48, 0.12, 1.0, 0.8, 0.35]);
+  miniColors = ["#ff5a1f", "#ff7a2a"];
+  showMini = true;
   enabled = true;
 
-  constructor(private canvas: HTMLCanvasElement, private mini?: HTMLCanvasElement, private halo?: HTMLCanvasElement) {
+  constructor(private canvas: HTMLCanvasElement, private mini?: HTMLCanvasElement) {
     this.gl = canvas.getContext("webgl2", { antialias: false, premultipliedAlpha: false });
     if (this.gl) this.init(this.gl);
     else this.drawFallbackNotice();
@@ -152,7 +157,7 @@ export class Visualizer {
     const loc = gl.getAttribLocation(prog, "p");
     gl.enableVertexAttribArray(loc);
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-    for (const u of ["u_data", "u_res", "u_time", "u_bass", "u_mode"]) this.uniforms[u] = gl.getUniformLocation(prog, u);
+    for (const u of ["u_data", "u_res", "u_time", "u_bass", "u_mode", "u_pal"]) this.uniforms[u] = gl.getUniformLocation(prog, u);
     this.tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -195,7 +200,6 @@ export class Visualizer {
     }
     if (this.enabled) this.render();
     this.renderMini();
-    this.renderHalo();
   };
 
   private resize(c: HTMLCanvasElement) {
@@ -227,62 +231,15 @@ export class Visualizer {
     gl.uniform2f(this.uniforms.u_res, this.canvas.width, this.canvas.height);
     gl.uniform1f(this.uniforms.u_time, (performance.now() - this.start) / 1000);
     gl.uniform1f(this.uniforms.u_bass, Math.min(1, this.bass * 1.6));
+    gl.uniform3fv(this.uniforms.u_pal, this.palette);
     gl.uniform1i(this.uniforms.u_mode, this.mode === "spectrum" ? 0 : this.mode === "radial" ? 1 : 2);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-  }
-
-  /** Halo of golden spectrum rays around the circular logo, top left. */
-  private renderHalo() {
-    const c = this.halo;
-    if (!c || c.clientWidth === 0) return;
-    this.resize(c);
-    const ctx = c.getContext("2d")!;
-    const { width: w, height: h } = c;
-    const cx = w / 2;
-    const cy = h / 2;
-    const scale = w / c.clientWidth;
-    const r0 = 23.5 * scale; // just outside the 44px logo
-    const maxLen = (w / 2 - r0) * 0.92;
-    ctx.clearRect(0, 0, w, h);
-    const bass = Math.min(1, this.bass * 1.6);
-    // soft glow that breathes with the bass
-    const glow = ctx.createRadialGradient(cx, cy, r0 * 0.9, cx, cy, r0 + maxLen);
-    glow.addColorStop(0, `rgba(247,183,49,${0.10 + bass * 0.35})`);
-    glow.addColorStop(1, "rgba(247,183,49,0)");
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, w, h);
-    const rays = 56;
-    const t = performance.now() / 1000;
-    ctx.lineCap = "round";
-    ctx.lineWidth = Math.max(1.5, 2.1 * scale);
-    for (let k = 0; k < rays; k++) {
-      // mirror left/right so the halo is symmetric, bass at the bottom
-      const half = k < rays / 2 ? k : rays - 1 - k;
-      const band = Math.floor(2 + (half / (rays / 2)) * 44);
-      const v = this.smooth[band] ?? 0;
-      const len = 1.5 * scale + v * maxLen;
-      const a = Math.PI / 2 + (k / rays) * Math.PI * 2 + Math.sin(t * 0.3) * 0.05;
-      const x0 = cx + Math.cos(a) * r0;
-      const y0 = cy + Math.sin(a) * r0;
-      const x1 = cx + Math.cos(a) * (r0 + len);
-      const y1 = cy + Math.sin(a) * (r0 + len);
-      const g = ctx.createLinearGradient(x0, y0, x1, y1);
-      g.addColorStop(0, "#c9780c");
-      g.addColorStop(1, v > 0.6 ? "#fff1c2" : "#f7b731");
-      ctx.strokeStyle = g;
-      ctx.globalAlpha = 0.35 + v * 0.65;
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
   }
 
   /** Small mirrored bar meter for the now-playing card. */
   private renderMini() {
     const c = this.mini;
-    if (!c || c.clientWidth === 0) return;
+    if (!c || c.clientWidth === 0 || !this.showMini) return;
     this.resize(c);
     const ctx = c.getContext("2d")!;
     const { width: w, height: h } = c;
@@ -292,7 +249,7 @@ export class Visualizer {
     for (let i = 0; i < bars; i++) {
       const v = this.smooth[Math.floor(4 + i * 1.6)] ?? 0;
       const bh = Math.max(2, v * h * 0.95);
-      ctx.fillStyle = i % 2 ? "#ff7a2a" : "#ff5a1f";
+      ctx.fillStyle = this.miniColors[i % 2];
       ctx.globalAlpha = 0.55 + v * 0.45;
       ctx.fillRect(i * bw + bw * 0.3, (h - bh) / 2, bw * 0.4, bh);
     }

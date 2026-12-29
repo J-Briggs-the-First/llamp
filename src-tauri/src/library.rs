@@ -48,6 +48,9 @@ pub fn scan(paths: &[String]) -> Vec<String> {
             out.push(p.clone());
         }
     }
+    // The same file can be reached twice (a folder and its subfolder).
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
     out
 }
 
