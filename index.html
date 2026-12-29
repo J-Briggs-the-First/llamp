@@ -10,14 +10,25 @@
   </head>
   <body>
     <div class="app">
-      <!-- Top bar: lines up with the three columns below it -->
+      <!-- Custom title bar (window decorations are drawn by Llamp) -->
+      <div class="titlebar" data-tauri-drag-region>
+        <div class="tb-left">
+          <button class="tb-btn" id="btn-settings" title="Settings (Ctrl+,)" aria-label="Settings"></button>
+          <button class="tb-btn" id="btn-left" title="Collapse sidebar (Ctrl+B)" aria-label="Toggle left sidebar"></button>
+        </div>
+        <div class="tb-title" id="tb-title" data-tauri-drag-region>Llamp</div>
+        <div class="tb-right">
+          <button class="tb-btn" id="btn-right" title="Collapse right panel (Ctrl+Shift+B)" aria-label="Toggle right panel"></button>
+          <span class="tb-sep"></span>
+          <button class="tb-btn win" id="win-min" title="Minimise" aria-label="Minimise"></button>
+          <button class="tb-btn win" id="win-max" title="Maximise" aria-label="Maximise"></button>
+          <button class="tb-btn win close" id="win-close" title="Close" aria-label="Close"></button>
+        </div>
+      </div>
+      <!-- Top bar: play / pause sits in the exact centre of the window -->
       <header class="topbar">
         <div class="top-left">
-          <button class="icon small" id="btn-settings" title="Settings (Ctrl+,)" aria-label="Settings"></button>
           <div class="brand"><img src="/logo.svg" alt="" /><span>llamp</span></div>
-        </div>
-
-        <div class="top-center">
           <section class="nowcard" aria-label="Now playing">
             <img class="art" id="np-art" alt="" />
             <button class="clock" id="np-time" title="Click to toggle elapsed / remaining">0:00</button>
@@ -28,29 +39,26 @@
             </div>
             <div class="miniviz"><canvas id="miniviz"></canvas></div>
           </section>
+        </div>
 
-          <div class="transport">
-            <button class="icon toggle" id="btn-shuffle" title="Shuffle (S)"></button>
-            <button class="icon" id="btn-prev" title="Previous (Z)"></button>
-            <button class="icon play" id="btn-play" title="Play / Pause (X / C)"></button>
-            <button class="icon" id="btn-next" title="Next (B)"></button>
-            <button class="icon toggle" id="btn-repeat" title="Repeat (R)"></button>
-          </div>
-
-          <div class="top-tools">
-            <button class="icon small" id="btn-stop" title="Stop (V)"></button>
-            <button class="eq-btn" id="btn-eq" title="Equalizer (E)">EQ</button>
-            <div class="volume">
-              <button class="icon small" id="btn-mute" title="Mute"></button>
-              <input type="range" id="volume" min="0" max="100" value="80" aria-label="Volume" />
-            </div>
-          </div>
+        <div class="transport">
+          <button class="icon toggle" id="btn-shuffle" title="Shuffle (S)"></button>
+          <button class="icon" id="btn-prev" title="Previous (Z)"></button>
+          <button class="icon play" id="btn-play" title="Play / Pause (X / C)"></button>
+          <button class="icon" id="btn-next" title="Next (B)"></button>
+          <button class="icon toggle" id="btn-repeat" title="Repeat (R)"></button>
         </div>
 
         <div class="top-right">
+          <button class="icon small" id="btn-stop" title="Stop (V)"></button>
+          <button class="eq-btn" id="btn-eq" title="Equalizer (E)">EQ</button>
+          <div class="volume">
+            <button class="icon small" id="btn-mute" title="Mute"></button>
+            <input type="range" id="volume" min="0" max="100" value="80" aria-label="Volume" />
+          </div>
           <label class="search">
             <span class="search-ico" id="search-ico"></span>
-            <input id="search" type="search" placeholder="Search your library (J)" />
+            <input id="search" type="search" placeholder="Search (J)" />
           </label>
         </div>
       </header>
@@ -62,7 +70,9 @@
         <h3 class="pl-head">Your playlists</h3>
         <nav class="nav playlists" id="nav-playlists"></nav>
         <div class="sidebar-foot">
-          <button class="ghost" id="btn-new-pl">+ New playlist</button>
+          <button class="ghost" id="btn-new-pl" title="New playlist"><span class="ico" id="ico-new"></span><span class="lbl">New playlist</span></button>
+          <button class="ghost" id="btn-import-pl" title="Import playlist (M3U, PLS, XSPF)"><span class="ico" id="ico-import"></span><span class="lbl">Import playlist</span></button>
+          <button class="ghost" id="btn-import-sp" title="Import from Spotify"><span class="ico" id="ico-spotify"></span><span class="lbl">Import from Spotify</span></button>
           <div class="add-row">
             <button class="pill" id="btn-add-files">Add files</button>
             <button class="pill" id="btn-add-folder">Add folder</button>
@@ -110,6 +120,8 @@
               <h2 id="pl-name" spellcheck="false">Playlist</h2>
               <div class="muted" id="pl-info"></div>
             </div>
+            <div class="spacer"></div>
+            <button class="btn small" id="pl-export" title="Save this playlist as an M3U8 file">Export</button>
           </div>
           <div class="table" id="track-table" tabindex="0">
             <div class="thead"><span>#</span><span>Title</span><span>Artist</span><span>Album</span><span class="r">Time</span></div>
@@ -153,6 +165,20 @@
         <div class="sheet-body">
           <nav class="sheet-nav" id="settings-nav"></nav>
           <div class="sheet-pages" id="settings-pages"></div>
+        </div>
+      </div>
+    </div>
+    <!-- Spotify import -->
+    <div class="modal" id="sp-import" hidden>
+      <div class="sheet narrow" role="dialog" aria-modal="true" aria-labelledby="sp-title">
+        <div class="sheet-head">
+          <h2 id="sp-title">Import from Spotify</h2>
+          <button class="icon small" id="sp-close" title="Close (Esc)" aria-label="Close"></button>
+        </div>
+        <div class="sp-list" id="sp-list"></div>
+        <div class="sheet-foot">
+          <span class="muted" id="sp-note">Tracks are matched to your local files. Unmatched tracks open in Spotify.</span>
+          <button class="btn primary" id="sp-go">Import selected</button>
         </div>
       </div>
     </div>

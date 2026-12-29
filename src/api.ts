@@ -13,6 +13,8 @@ export interface Track {
   duration?: number | null;
   bitrate?: number | null;
   sampleRate?: number | null;
+  /** "spotify" for imported tracks with no local file (path is a spotify: URI). */
+  source?: "spotify";
 }
 
 export interface Frame {
@@ -65,3 +67,48 @@ export const library = {
 };
 
 export const AUDIO_EXTS = ["mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "mp4", "aiff", "aif", "caf", "mka", "webm"];
+
+export interface ImportedPlaylist {
+  name: string;
+  paths: string[];
+  missing: string[];
+}
+
+export const playlists = {
+  import: (path: string) => invoke<ImportedPlaylist>("playlist_import", { path }),
+  export: (path: string, name: string, tracks: { path: string; title: string; artist?: string | null; duration?: number | null }[]) =>
+    invoke<void>("playlist_export", { path, name, tracks }),
+};
+
+export const PLAYLIST_EXTS = ["m3u", "m3u8", "pls", "xspf"];
+
+export interface SpotifyStatus {
+  connected: boolean;
+  user: string | null;
+  clientId: string;
+  redirectUri: string;
+}
+export interface SpotifyPlaylist {
+  id: string;
+  name: string;
+  owner: string;
+  total: number;
+  image: string | null;
+}
+export interface SpotifyTrack {
+  uri: string;
+  title: string;
+  artist: string | null;
+  album: string | null;
+  duration: number | null;
+  trackNo: number | null;
+}
+
+export const spotify = {
+  status: () => invoke<SpotifyStatus>("spotify_status"),
+  connect: (clientId: string) => invoke<SpotifyStatus>("spotify_connect", { clientId }),
+  disconnect: () => invoke<void>("spotify_disconnect"),
+  playlists: () => invoke<SpotifyPlaylist[]>("spotify_playlists"),
+  tracks: (id: string) => invoke<SpotifyTrack[]>("spotify_playlist_tracks", { id }),
+  open: (uri: string) => invoke<void>("spotify_open", { uri }),
+};

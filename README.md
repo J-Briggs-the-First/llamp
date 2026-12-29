@@ -18,6 +18,9 @@ macOS, Android and iOS later from the same codebase.
 - Cover art from tags or `cover.jpg` / `folder.jpg`; tracks without art get a generated cover
 - Songs, Albums and Artists views, History and Up next, status bar
 - Settings (gear, top left or Ctrl+,): accent colour, layout, seek step, resume, history, reset
+- Playlist files: import M3U, M3U8, PLS and XSPF (button, drag and drop or `llamp list.m3u8`); export as M3U8
+- Spotify playlist import (Settings › Spotify): sign in with your own Spotify app's Client ID (PKCE, no secret). Tracks are matched to local files; the rest open in Spotify
+- Custom title bar with settings, collapsible left sidebar (Ctrl+B) and right panel (Ctrl+Shift+B); play / pause always in the centre
 - MPRIS: media keys, desktop media widgets and controllers such as Empress
 - Open with: `llamp song.mp3 ~/Music/Album` adds and plays them
 - Everything is remembered between launches (playlists, EQ, volume, view)

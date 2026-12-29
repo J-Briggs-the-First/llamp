@@ -1,6 +1,8 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { player, library, media, AUDIO_EXTS, type Track, type Frame, type EqSettings, type PlayState } from "./api";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { player, library, media, playlists as plFiles, spotify, PLAYLIST_EXTS, AUDIO_EXTS, type SpotifyPlaylist, type SpotifyStatus, type Track, type Frame, type EqSettings, type PlayState } from "./api";
 import { icons } from "./icons";
 import { BAND_LABELS, BUILTIN_PRESETS, QUICK_SHAPES } from "./presets";
 import { Visualizer, VIZ_MODES, type VizMode } from "./visualizer";
@@ -14,6 +16,8 @@ interface Playlist {
   id: string;
   name: string;
   tracks: Track[];
+  /** Set when the playlist was imported from Spotify, so re-importing updates it. */
+  spotifyId?: string;
 }
 
 type ViewKey = "all" | "history" | "albums" | "artists" | `pl:${string}` | `album:${string}` | `artist:${string}`;
@@ -48,10 +52,11 @@ interface Persisted {
   timeRemaining: boolean;
   uiVersion?: number;
   settings: Settings;
+  leftCollapsed: boolean;
 }
 
 const STORE_KEY = "llamp.state.v1";
-const APP_VERSION = "0.3.0";
+const APP_VERSION = "0.4.0";
 const uid = () => Math.random().toString(36).slice(2, 10);
 
 function defaults(): Persisted {
@@ -74,6 +79,7 @@ function defaults(): Persisted {
     eqPanel: false,
     timeRemaining: false,
     uiVersion: 2,
+    leftCollapsed: false,
     settings: { accent: "orange", seekStep: 5, resume: true, showRight: true, miniMeter: true, footer: true },
   };
 }
@@ -244,9 +250,17 @@ async function playFromView(v: ViewKey, index: number) {
   await playIndex(index);
 }
 
+const isRemote = (t?: Track) => !!t && (t.source === "spotify" || t.path.startsWith("spotify:"));
+
 async function playIndex(index: number, autoplay = true) {
   const t = st.queue[index];
   if (!t) return;
+  if (isRemote(t)) {
+    // No local file: hand the track to the Spotify app.
+    spotify.open(t.path).catch((e) => toast(String(e)));
+    toast(`“${t.title}” isn’t on this computer, so it opened in Spotify.`);
+    return;
+  }
   st.queueIndex = index;
   position = 0;
   duration = t.duration ?? 0;
@@ -266,13 +280,19 @@ function nextIndex(auto: boolean): number {
   if (auto && st.repeat === "one") return st.queueIndex;
   if (st.shuffle && n > 1) {
     let i;
+    let guard = 0;
     do i = Math.floor(Math.random() * n);
-    while (i === st.queueIndex);
+    while ((i === st.queueIndex || isRemote(st.queue[i])) && ++guard < 200);
     return i;
   }
-  const i = st.queueIndex + 1;
-  if (i < n) return i;
-  return st.repeat === "all" || !auto ? 0 : -1;
+  // Step over Spotify-only entries when moving through the queue.
+  for (let k = 1; k <= n; k++) {
+    const i = st.queueIndex + k;
+    if (i >= n && st.repeat !== "all" && auto) return -1;
+    const j = i % n;
+    if (!isRemote(st.queue[j])) return j;
+  }
+  return -1;
 }
 
 async function next(auto = false) {
@@ -314,7 +334,12 @@ function targetPlaylist(): Playlist {
   return p;
 }
 
+const isPlaylistFile = (p: string) => PLAYLIST_EXTS.includes(p.split(".").pop()?.toLowerCase() ?? "");
+
 async function addPaths(paths: string[]) {
+  const lists = paths.filter(isPlaylistFile);
+  paths = paths.filter((p) => !isPlaylistFile(p));
+  for (const l of lists) await importPlaylistFile(l);
   if (!paths.length) return;
   const files = await library.scan(paths);
   if (!files.length) return toast("No supported audio files found");
@@ -352,13 +377,13 @@ function renderNav() {
     ["history", "Recently played", icons.history, st.history.length],
   ];
   lib.innerHTML = libItems
-    .map(([k, name, ico, n]) => `<button data-view="${k}" class="${st.view === k || (k === "albums" && st.view.startsWith("album:")) || (k === "artists" && st.view.startsWith("artist:")) ? "active" : ""}">${ico}<span class="name">${name}</span><span class="count">${n || ""}</span></button>`)
+    .map(([k, name, ico, n]) => `<button data-view="${k}" class="${st.view === k || (k === "albums" && st.view.startsWith("album:")) || (k === "artists" && st.view.startsWith("artist:")) ? "active" : ""}">${ico}<span class="name">${name}</span><span class="count">${n || ""}</span></button>`.replace("<button ", `<button title="${name}" `))
     .join("");
   $("nav-playlists").innerHTML = st.playlists
     .map((p) => {
       const k = `pl:${p.id}`;
       const playing = st.queueSource === k && playState === "playing";
-      return `<button data-view="${k}" class="${st.view === k ? "active" : ""}">${icons.list}<span class="name">${esc(p.name)}</span>${
+      return `<button data-view="${k}" title="${esc(p.name)}" class="${st.view === k ? "active" : ""}">${p.spotifyId ? icons.spotify : icons.list}<span class="name">${esc(p.name)}</span>${
         playing ? '<span class="playing-dot"></span>' : `<span class="count">${p.tracks.length || ""}</span>`
       }<span class="del" data-del="${p.id}" title="Delete playlist">✕</span></button>`;
     })
@@ -396,6 +421,7 @@ function renderGrid() {
 
 function renderRows() {
   const grid = isGridView();
+  $("pl-export").hidden = !viewPlaylist();
   $("grid-view").hidden = !grid;
   $("track-table").hidden = grid;
   $("pl-back").hidden = !isGroupView();
@@ -411,9 +437,9 @@ function renderRows() {
   $("track-rows").innerHTML = rows
     .map(({ t, i }) => {
       const playing = cur && t.path === cur.path && (isCurView || st.view === "all");
-      const cls = ["row", playing ? "playing" : "", selected.has(i) ? "sel" : ""].join(" ");
+      const cls = ["row", playing ? "playing" : "", selected.has(i) ? "sel" : "", isRemote(t) ? "remote" : ""].join(" ");
       const num = playing ? icons.speaker : String(i + 1);
-      return `<div class="${cls}" data-i="${i}" draggable="${!!viewPlaylist()}"><span class="n">${num}</span><span title="${esc(t.title)}">${esc(t.title)}</span><span>${esc(t.artist ?? "")}</span><span>${esc(t.album ?? "")}</span><span class="d">${fmt(t.duration)}</span></div>`;
+      return `<div class="${cls}" data-i="${i}" draggable="${!!viewPlaylist()}"><span class="n">${num}</span><span title="${esc(t.title)}">${esc(t.title)}${isRemote(t) ? '<span class="badge-sp">Spotify</span>' : ""}</span><span>${esc(t.artist ?? "")}</span><span>${esc(t.album ?? "")}</span><span class="d">${fmt(t.duration)}</span></div>`;
     })
     .join("");
   const tracks = viewTracks();
@@ -438,6 +464,7 @@ async function renderNowPlaying() {
   $("np-big-title").textContent = t?.title ?? "—";
   $("np-big-artist").textContent = [t?.artist, t?.album].filter(Boolean).join(" · ");
   document.title = t ? `${t.title}${t.artist ? " – " + t.artist : ""} · Llamp` : "Llamp";
+  $("tb-title").textContent = t ? `${t.title}${t.artist ? " – " + t.artist : ""}` : "Llamp";
   const cover = t ? await coverFor(t) : null;
   for (const id of ["np-art", "np-big-art"]) {
     const img = $<HTMLImageElement>(id);
@@ -682,10 +709,17 @@ function applySettings() {
   document.querySelector(".miniviz")!.toggleAttribute("hidden", !cfg.miniMeter);
   const app = document.querySelector(".app")!;
   app.classList.toggle("no-right", !cfg.showRight);
+  app.classList.toggle("left-collapsed", st.leftCollapsed);
+  $("btn-left").classList.toggle("on", !st.leftCollapsed);
+  $("btn-right").classList.toggle("on", cfg.showRight);
+  $("btn-left").title = st.leftCollapsed ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)";
+  $("btn-right").title = cfg.showRight ? "Hide right panel (Ctrl+Shift+B)" : "Show right panel (Ctrl+Shift+B)";
   app.classList.toggle("no-foot", !cfg.footer);
 }
 
-type SettingsPage = "appearance" | "playback" | "library" | "keys" | "about";
+type SettingsPage = "appearance" | "playback" | "library" | "spotify" | "keys" | "about";
+let spStatus: SpotifyStatus | null = null;
+let spBusy = false;
 let settingsPage: SettingsPage = "appearance";
 
 const toggleRow = (key: string, title: string, desc: string, on: boolean) =>
@@ -696,6 +730,7 @@ function renderSettings() {
     ["appearance", "Appearance"],
     ["playback", "Playback"],
     ["library", "Library"],
+    ["spotify", "Spotify"],
     ["keys", "Keyboard"],
     ["about", "About"],
   ];
@@ -726,12 +761,28 @@ function renderSettings() {
       `<div class="set-row"><div class="lbl"><div>Library</div><div>${n} track${n === 1 ? "" : "s"} in ${st.playlists.length} playlist${st.playlists.length === 1 ? "" : "s"}.</div></div><div style="display:flex;gap:8px"><button class="btn" data-action="addFiles">Add files</button><button class="btn" data-action="addFolder">Add folder</button></div></div>` +
       `<div class="set-row"><div class="lbl"><div>Listening history</div><div>${st.history.length} recently played track${st.history.length === 1 ? "" : "s"}.</div></div><button class="btn danger" data-action="clearHistory">Clear history</button></div>` +
       `<div class="set-row"><div class="lbl"><div>Reset Llamp</div><div>Removes playlists, history and settings. Your music files are not touched.</div></div><button class="btn danger" data-action="reset">Reset…</button></div>`;
+  } else if (settingsPage === "spotify") {
+    const sp = spStatus;
+    const redirect = sp?.redirectUri ?? "http://127.0.0.1:8898/callback";
+    html =
+      `<div class="set-block"><div class="sp-status ${sp?.connected ? "on" : ""}"><i></i><span>${sp?.connected ? `Connected${sp.user ? ` as <b>${esc(sp.user)}</b>` : ""}` : "Not connected"}</span></div></div>` +
+      `<div class="set-block"><label for="sp-client">Client ID</label><input class="field" id="sp-client" spellcheck="false" autocomplete="off" placeholder="32-character Client ID from your Spotify app" value="${esc(sp?.clientId ?? "")}">` +
+      `<div class="inline">${sp?.connected
+        ? `<button class="btn primary" data-action="spImport">Import playlists…</button><button class="btn danger" data-action="spDisconnect">Disconnect</button>`
+        : `<button class="btn primary" data-action="spConnect" ${spBusy ? "disabled" : ""}>${spBusy ? "Waiting for browser…" : "Connect to Spotify"}</button>`}</div></div>` +
+      `<div class="set-block"><label>One-time setup</label><ol class="set-help">
+        <li>Open the <b>Spotify Developer Dashboard</b> (developer.spotify.com/dashboard), sign in and choose <b>Create app</b>.</li>
+        <li>Under <b>Redirect URIs</b> add <span class="copyable">${esc(redirect)}</span> <button class="btn small" data-action="spCopy">Copy</button> and tick <b>Web API</b>.</li>
+        <li>In <b>User Management</b>, add the email of the Spotify account you will sign in with.</li>
+        <li>Copy the app’s <b>Client ID</b> into the box above and press <b>Connect</b>. No client secret is needed.</li>
+      </ol></div>` +
+      `<div class="set-block"><label>How imported playlists work</label><p class="set-help" style="padding:0">Each track is matched to a file in your library by artist and title. Matches play in Llamp; the rest show a Spotify badge and open in the Spotify app. Spotify only lets development apps read playlists you own or collaborate on. Re-importing a playlist updates it.</p></div>`;
   } else if (settingsPage === "keys") {
     const keys: [string, string][] = [
       ["Z", "Previous"], ["X", "Play / restart"], ["C or Space", "Pause / resume"], ["V", "Stop"], ["B", "Next"],
       ["S", "Shuffle"], ["R", "Repeat"], ["E", "Equalizer"], ["J", "Search"], ["L or Ctrl+O", "Add files"],
       ["← / →", `Seek ${c.seekStep} s`], ["↑ / ↓", "Volume"], ["Enter", "Play selected"], ["Delete", "Remove selected"],
-      ["Ctrl+,", "Settings"], ["Media keys", "Work system-wide through MPRIS"],
+      ["Ctrl+,", "Settings"], ["Ctrl+B", "Collapse left sidebar"], ["Ctrl+Shift+B", "Show / hide right panel"], ["Media keys", "Work system-wide through MPRIS"],
     ];
     html = `<div class="keys">${keys.map(([k, d]) => `<kbd>${k}</kbd><span>${d}</span>`).join("")}</div>`;
   } else {
@@ -757,6 +808,7 @@ function wireSettings() {
     const b = (e.target as HTMLElement).closest<HTMLElement>("[data-page]");
     if (!b) return;
     settingsPage = b.dataset.page as SettingsPage;
+    if (settingsPage === "spotify") refreshSpotify();
     renderSettings();
   });
   const pages = $("settings-pages");
@@ -777,6 +829,16 @@ function wireSettings() {
       if (a === "addFiles") addFilesDialog();
       if (a === "addFolder") addFolderDialog();
       if (a === "clearHistory") (st.history = []), toast("History cleared");
+      if (a === "spCopy") {
+        navigator.clipboard?.writeText(spStatus?.redirectUri ?? "http://127.0.0.1:8898/callback").catch(() => {});
+        return toast("Redirect URI copied");
+      }
+      if (a === "spConnect") return spotifyConnect();
+      if (a === "spDisconnect") {
+        spotify.disconnect().then(refreshSpotify).catch((err) => toast(String(err)));
+        return;
+      }
+      if (a === "spImport") return openSpotifyImport();
       if (a === "reset") {
         if (!act.classList.contains("confirm")) {
           act.classList.add("confirm");
@@ -803,6 +865,197 @@ function wireSettings() {
     }
     save();
   });
+}
+
+// ---------------------------------------------------------------------------
+// Playlist files and Spotify import
+// ---------------------------------------------------------------------------
+
+async function importPlaylistFile(path: string) {
+  try {
+    const imp = await plFiles.import(path);
+    if (!imp.paths.length) return toast(`“${imp.name}”: none of its ${imp.missing.length} tracks were found on this computer`);
+    const tracks: Track[] = [];
+    for (let i = 0; i < imp.paths.length; i += 40) tracks.push(...(await library.readMeta(imp.paths.slice(i, i + 40))));
+    const pl: Playlist = { id: uid(), name: imp.name, tracks };
+    st.playlists.push(pl);
+    st.view = `pl:${pl.id}`;
+    save();
+    renderAll();
+    toast(`Imported “${imp.name}”: ${tracks.length} track${tracks.length === 1 ? "" : "s"}${imp.missing.length ? `, ${imp.missing.length} not found` : ""}`);
+  } catch (e) {
+    toast(`Could not import ${path.split("/").pop()}: ${e}`);
+  }
+}
+
+async function importPlaylistDialog() {
+  const res = await openDialog({ multiple: true, filters: [{ name: "Playlists", extensions: PLAYLIST_EXTS }] });
+  if (!res) return;
+  for (const p of Array.isArray(res) ? res : [res]) await importPlaylistFile(p);
+}
+
+async function exportPlaylist() {
+  const pl = viewPlaylist();
+  if (!pl) return;
+  const safe = pl.name.replace(/[\\/:*?"<>|]+/g, " ").trim() || "playlist";
+  const path = await saveDialog({ defaultPath: `${safe}.m3u8`, filters: [{ name: "M3U8 playlist", extensions: ["m3u8", "m3u"] }] });
+  if (!path) return;
+  try {
+    await plFiles.export(path, pl.name, pl.tracks.map(({ path, title, artist, duration }) => ({ path, title, artist, duration })));
+    const skipped = pl.tracks.filter(isRemote).length;
+    toast(`Saved ${path.split("/").pop()}${skipped ? ` (${skipped} Spotify-only track${skipped === 1 ? "" : "s"} left out)` : ""}`);
+  } catch (e) {
+    toast(`Export failed: ${e}`);
+  }
+}
+
+async function refreshSpotify() {
+  spStatus = await spotify.status().catch(() => null);
+  if (!$("settings").hidden && settingsPage === "spotify") renderSettings();
+}
+
+async function spotifyConnect() {
+  const id = ($("sp-client") as HTMLInputElement | null)?.value.trim() ?? "";
+  spBusy = true;
+  renderSettings();
+  toast("Sign in to Spotify in your browser…");
+  try {
+    spStatus = await spotify.connect(id);
+    toast(`Connected to Spotify${spStatus.user ? ` as ${spStatus.user}` : ""}`);
+  } catch (e) {
+    toast(String(e));
+  } finally {
+    spBusy = false;
+    await refreshSpotify();
+    renderSettings();
+  }
+}
+
+/** Normalised "artist|title" key used to match Spotify tracks to local files. */
+function matchKey(artist: string | null | undefined, title: string): string {
+  const clean = (s: string) =>
+    s
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/\s*[([].*?(feat|ft\.|with|remaster|live|version|edit|mix).*?[)\]]/g, "")
+      .replace(/\s+-\s+.*(remaster|version|edit|live|mono|stereo).*$/g, "")
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+  const firstArtist = (artist ?? "").split(/,|&| feat\.? | ft\.? | x /i)[0];
+  return `${clean(firstArtist)}|${clean(title)}`;
+}
+
+let spLists: SpotifyPlaylist[] = [];
+
+async function openSpotifyImport() {
+  openSettings(false);
+  const status = await spotify.status().catch(() => null);
+  if (!status?.connected) {
+    settingsPage = "spotify";
+    await refreshSpotify();
+    openSettings(true);
+    return toast("Connect to Spotify first");
+  }
+  $("sp-import").hidden = false;
+  $("sp-list").innerHTML = '<div class="side-empty">Loading your playlists…</div>';
+  try {
+    spLists = await spotify.playlists();
+  } catch (e) {
+    $("sp-list").innerHTML = `<div class="side-empty">${esc(String(e))}</div>`;
+    return;
+  }
+  const already = new Set(st.playlists.map((p) => p.spotifyId).filter(Boolean));
+  $("sp-list").innerHTML = spLists.length
+    ? spLists
+        .map(
+          (p, i) =>
+            `<label class="sp-item">${p.image ? `<img src="${esc(p.image)}" alt="">` : '<div class="ph"></div>'}<div class="t"><div>${esc(p.name)}</div><div>${esc(p.owner)} · ${p.total} track${p.total === 1 ? "" : "s"}${already.has(p.id) ? " · imported" : ""}</div></div><input type="checkbox" data-i="${i}"></label>`
+        )
+        .join("")
+    : '<div class="side-empty">No playlists found on this Spotify account.</div>';
+}
+
+async function importSpotifySelected() {
+  const picks = [...$("sp-list").querySelectorAll<HTMLInputElement>("input:checked")].map((c) => spLists[+c.dataset.i!]);
+  if (!picks.length) return toast("Tick at least one playlist");
+  const btn = $<HTMLButtonElement>("sp-go");
+  btn.disabled = true;
+  const local = new Map<string, Track>();
+  for (const t of allTracks()) if (!isRemote(t)) local.set(matchKey(t.artist, t.title), t);
+  let matched = 0;
+  let total = 0;
+  try {
+    for (const [k, p] of picks.entries()) {
+      btn.textContent = `Importing ${k + 1} of ${picks.length}…`;
+      const items = await spotify.tracks(p.id);
+      const tracks: Track[] = items.map((it) => {
+        const hit = local.get(matchKey(it.artist, it.title));
+        total++;
+        if (hit) return matched++, hit;
+        return { path: it.uri, title: it.title, artist: it.artist, album: it.album, duration: it.duration, trackNo: it.trackNo, source: "spotify" };
+      });
+      const existing = st.playlists.find((x) => x.spotifyId === p.id);
+      if (existing) {
+        existing.tracks = tracks;
+        existing.name = p.name;
+        resyncQueue(`pl:${existing.id}`);
+      } else st.playlists.push({ id: uid(), name: p.name, tracks, spotifyId: p.id });
+    }
+    save();
+    renderAll();
+    $("sp-import").hidden = true;
+    toast(`Imported ${picks.length} playlist${picks.length === 1 ? "" : "s"}: ${matched} of ${total} tracks found on this computer`);
+  } catch (e) {
+    toast(String(e));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Import selected";
+  }
+}
+
+function wireImports() {
+  $("ico-new").innerHTML = icons.plus;
+  $("ico-import").innerHTML = icons.importList;
+  $("ico-spotify").innerHTML = icons.spotify;
+  $("btn-import-pl").onclick = () => importPlaylistDialog();
+  $("btn-import-sp").onclick = () => openSpotifyImport();
+  $("pl-export").onclick = () => exportPlaylist();
+  $("sp-close").innerHTML = icons.x;
+  $("sp-close").onclick = () => ($("sp-import").hidden = true);
+  $("sp-import").addEventListener("click", (e) => {
+    if (e.target === $("sp-import")) $("sp-import").hidden = true;
+  });
+  $("sp-go").onclick = () => importSpotifySelected();
+}
+
+// ---------------------------------------------------------------------------
+// Title bar and sidebars
+// ---------------------------------------------------------------------------
+
+function toggleLeft() {
+  st.leftCollapsed = !st.leftCollapsed;
+  save();
+  applySettings();
+}
+function toggleRight() {
+  st.settings.showRight = !st.settings.showRight;
+  save();
+  applySettings();
+}
+
+function wireTitlebar() {
+  const win = getCurrentWindow();
+  $("btn-left").innerHTML = icons.sideLeft;
+  $("btn-right").innerHTML = icons.sideRight;
+  $("win-min").innerHTML = icons.winMin;
+  $("win-max").innerHTML = icons.winMax;
+  $("win-close").innerHTML = icons.x;
+  $("btn-left").onclick = toggleLeft;
+  $("btn-right").onclick = toggleRight;
+  $("win-min").onclick = () => win.minimize();
+  $("win-max").onclick = () => win.toggleMaximize();
+  $("win-close").onclick = () => win.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,6 +1360,11 @@ function wire() {
   document.addEventListener("keydown", (e) => {
     const tgt = e.target as HTMLElement;
     if (e.ctrlKey && e.key === ",") return (e.preventDefault(), openSettings(!!$("settings").hidden));
+    if (e.ctrlKey && e.key.toLowerCase() === "b") return (e.preventDefault(), e.shiftKey ? toggleRight() : toggleLeft());
+    if (!$("sp-import").hidden) {
+      if (e.key === "Escape") $("sp-import").hidden = true;
+      return;
+    }
     if (!$("settings").hidden) {
       if (e.key === "Escape") openSettings(false);
       return;
@@ -1158,6 +1416,9 @@ function wire() {
 async function main() {
   wire();
   wireSettings();
+  wireTitlebar();
+  wireImports();
+  refreshSpotify();
   applySettings();
   setupEq();
   applyVolume();

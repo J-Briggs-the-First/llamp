@@ -1,6 +1,8 @@
 mod audio;
 mod library;
 mod media;
+mod playlists;
+mod spotify;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -63,6 +65,42 @@ async fn media_set_track(app: AppHandle, title: String, artist: Option<String>, 
 #[tauri::command]
 fn media_set_volume(media: State<Media>, volume: f64) {
     media.set_volume(volume);
+}
+
+#[tauri::command]
+async fn playlist_import(path: String) -> Result<playlists::Imported, String> {
+    tauri::async_runtime::spawn_blocking(move || playlists::import(std::path::Path::new(&path)).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn playlist_export(path: String, name: String, tracks: Vec<playlists::ExportTrack>) -> Result<(), String> {
+    playlists::export_m3u(std::path::Path::new(&path), &name, &tracks).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn spotify_status(app: AppHandle) -> spotify::Status {
+    spotify::status(&app)
+}
+#[tauri::command]
+async fn spotify_connect(app: AppHandle, client_id: String) -> Result<spotify::Status, String> {
+    spotify::connect(app, client_id).await
+}
+#[tauri::command]
+fn spotify_disconnect(app: AppHandle) -> Result<(), String> {
+    spotify::disconnect(&app)
+}
+#[tauri::command]
+async fn spotify_playlists(app: AppHandle) -> Result<Vec<spotify::PlaylistInfo>, String> {
+    spotify::playlists(app).await
+}
+#[tauri::command]
+async fn spotify_playlist_tracks(app: AppHandle, id: String) -> Result<Vec<spotify::SpotifyTrack>, String> {
+    spotify::playlist_tracks(app, id).await
+}
+#[tauri::command]
+fn spotify_open(app: AppHandle, uri: String) -> Result<(), String> {
+    spotify::open_uri(&app, &uri)
 }
 
 #[tauri::command]
@@ -162,6 +200,14 @@ pub fn run() {
             startup_paths,
             media_set_track,
             media_set_volume,
+            playlist_import,
+            playlist_export,
+            spotify_status,
+            spotify_connect,
+            spotify_disconnect,
+            spotify_playlists,
+            spotify_playlist_tracks,
+            spotify_open,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
