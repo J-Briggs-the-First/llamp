@@ -65,7 +65,7 @@ async function start(...args) {
   app.stderr.on("data", (d) => (log += d));
   browser = await until("window opens", () => chromium.connectOverCDP("http://127.0.0.1:9333"), 60000);
   page = await until("page loads", () => browser.contexts()[0].pages().find((p) => p.url().includes("tauri.localhost")));
-  await page.waitForSelector("#status-right:not(:empty)", { timeout: 30000 });
+  await page.waitForSelector("#nav-lib button", { timeout: 30000 });
 }
 async function quit() {
   const gone = new Promise((r) => app.once("exit", r));
@@ -166,8 +166,8 @@ try {
   await step("remembers the library and imports a playlist", async () => {
     await start(list);
     await until("playlist", async () => has(await titles(), "Charlie", "Alpha", "Missing"));
-    const n = await page.innerText("#status-right");
-    assert.match(n, /^3 tracks/, n); // the same files, not second copies
+    const n = await page.innerText('#nav-lib [data-view="all"] .count');
+    assert.equal(n, "3"); // the same files, not second copies
     await page.screenshot({ path: path.join(out, "playlist.png") });
     await quit();
   });
