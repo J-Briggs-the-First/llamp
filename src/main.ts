@@ -7,7 +7,7 @@ import { icons } from "./icons";
 import { BAND_LABELS, BUILTIN_PRESETS, QUICK_SHAPES } from "./presets";
 import { Visualizer, VIZ_MODES, type VizMode } from "./visualizer";
 import { relocate } from "./relocate";
-import { genericCover, trackFallback } from "./covers";
+import { genericCover, trackFallback, setDefaultCover, type DefaultCover } from "./covers";
 
 // ---------------------------------------------------------------------------
 // State
@@ -31,6 +31,8 @@ interface Settings {
   showRight: boolean;
   miniMeter: boolean;
   footer: boolean;
+  /** Artwork for songs that have none. */
+  cover: DefaultCover;
 }
 type Repeat = "off" | "all" | "one";
 
@@ -71,7 +73,7 @@ interface Persisted {
 }
 
 const STORE_KEY = "llamp.state.v1";
-const APP_VERSION = "0.7.0";
+const APP_VERSION = "0.8.0";
 const uid = () => Math.random().toString(36).slice(2, 10);
 
 function defaults(): Persisted {
@@ -100,7 +102,7 @@ function defaults(): Persisted {
     timeRemaining: false,
     uiVersion: 2,
     leftCollapsed: false,
-    settings: { accent: "orange", seekStep: 5, resume: true, showRight: true, miniMeter: true, footer: true },
+    settings: { accent: "orange", seekStep: 5, resume: true, showRight: true, miniMeter: true, footer: true, cover: "navy" },
   };
 }
 
@@ -1213,6 +1215,7 @@ const ACCENTS: Record<Accent, { label: string; a: string; b: string; soft: strin
 
 function applySettings() {
   const cfg = st.settings;
+  setDefaultCover(cfg.cover ?? "navy");
   const acc = ACCENTS[cfg.accent] ?? ACCENTS.orange;
   const root = document.documentElement.style;
   root.setProperty("--accent", acc.a);
@@ -1255,6 +1258,13 @@ function renderSettings() {
       `<div class="set-row"><div class="lbl"><div>Accent colour</div><div>Used for highlights, sliders and the visualizer.</div></div><div class="swatches">${(Object.keys(ACCENTS) as Accent[])
         .map((k) => `<button data-accent="${k}" class="${c.accent === k ? "on" : ""}" title="${ACCENTS[k].label}" style="background:linear-gradient(135deg,${ACCENTS[k].b},${ACCENTS[k].a})"></button>`)
         .join("")}</div></div>` +
+      `<div class="set-row"><div class="lbl"><div>Cover for songs without artwork</div><div>Shown in lists, albums and the now-playing panel.</div></div><select data-select="cover">${[
+        ["navy", "Llama with headphones (navy)"],
+        ["neon", "Llama with headphones (neon)"],
+        ["generated", "Generated from the album name"],
+      ]
+        .map(([v, l]) => `<option value="${v}" ${(c.cover ?? "navy") === v ? "selected" : ""}>${l}</option>`)
+        .join("")}</select></div>` +
       toggleRow("vizOn", "Visualizer panel", "Show the visualizer above the playlist.", st.vizOn) +
       toggleRow("miniMeter", "Mini meter", "Small level meter in the now-playing card.", c.miniMeter) +
       toggleRow("showRight", "History and now playing column", "The column on the right of the window.", c.showRight) +
@@ -1374,6 +1384,11 @@ function wireSettings() {
     const sel = (e.target as HTMLElement).closest<HTMLSelectElement>("[data-select]");
     if (!sel) return;
     if (sel.dataset.select === "seekStep") st.settings.seekStep = +sel.value;
+    if (sel.dataset.select === "cover") {
+      st.settings.cover = sel.value as DefaultCover;
+      applySettings();
+      renderAll();
+    }
     if (sel.dataset.select === "vizMode") {
       viz.mode = st.vizMode = sel.value as VizMode;
       renderVizModes();

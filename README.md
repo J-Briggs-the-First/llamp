@@ -15,7 +15,7 @@ macOS, Android and iOS later from the same codebase.
   rename (double-click the title), delete, search, multi-select (Ctrl/Shift), Delete to remove
 - Shuffle, repeat all / one, elapsed or remaining time (click the clock), Up next and History
 - GPU visualizer (WebGL2): Spectrum, Halo and Scope modes, plus a mini meter in the now-playing card
-- Cover art from tags or `cover.jpg` / `folder.jpg`; tracks without art get a generated cover
+- Cover art from tags or `cover.jpg` / `folder.jpg`; songs without art show a pixel-art llama with headphones (navy or neon, or a generated cover: Settings › Appearance)
 - Songs, Albums and Artists views (artists use their album art), History and Up next, status bar
 - Large collections: Add folder scans and reads tags on all CPU cores with a progress window
   (percentage, songs added, time left, Cancel). Lists draw only the rows on screen, so 150,000 songs scroll smoothly

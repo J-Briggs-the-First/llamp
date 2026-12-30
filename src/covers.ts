@@ -57,7 +57,17 @@ ${round ? '<clipPath id="c"><circle cx="150" cy="150" r="150"/></clipPath><g cli
 }
 
 /** Stand-in cover for a track: shared by every track on the same album. */
+/** Cover used for songs without artwork: one of the pixel-art llamas, or a generated cover. */
+export type DefaultCover = "navy" | "neon" | "generated";
+let defaultCover: DefaultCover = "navy";
+export const setDefaultCover = (c: DefaultCover) => (defaultCover = c);
+export const LLAMA_COVERS: Record<Exclude<DefaultCover, "generated">, string> = {
+  navy: "/covers/llama-navy.png",
+  neon: "/covers/llama-neon.png",
+};
+
 export function trackFallback(t: Track): string {
+  if (defaultCover !== "generated") return LLAMA_COVERS[defaultCover];
   const album = t.album?.trim();
   const artist = t.artist?.trim();
   if (album) return genericCover(`album:${album}|${artist ?? ""}`, album);
