@@ -63,6 +63,10 @@ fn player_set_volume(engine: State<Engine>, remote: State<Remote>, volume: f32) 
     remote.set_volume(volume);
 }
 #[tauri::command]
+fn player_set_balance(engine: State<Engine>, balance: f32) {
+    engine.set_balance(balance);
+}
+#[tauri::command]
 fn player_set_eq(engine: State<Engine>, eq: EqParams) {
     engine.set_eq(eq);
 }
@@ -207,6 +211,11 @@ async fn library_cover(path: String) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || library::cover(&path)).await.ok().flatten()
 }
 
+#[tauri::command]
+async fn image_read(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || library::read_image(&path)).await.map_err(|e| e.to_string())?
+}
+
 /// Streams playback position and visualizer data to the UI at ~60 fps.
 fn spawn_frame_emitter(app: AppHandle) {
     thread::Builder::new()
@@ -294,11 +303,13 @@ pub fn run() {
             player_stop,
             player_seek,
             player_set_volume,
+            player_set_balance,
             player_set_eq,
             player_status,
             library_scan,
             library_read_meta,
             library_cover,
+            image_read,
             library_scan_bulk,
             library_read_meta_bulk,
             library_cancel,

@@ -2,13 +2,14 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { player, library, media, stateFile, playlists as plFiles, spotify, PLAYLIST_EXTS, AUDIO_EXTS, type SpotifyPlaylist, type SpotifyStatus, type ImportProgress, type Track, type Frame, type EqSettings, type PlayState } from "./api";
+import { player, library, media, stateFile, playlists as plFiles, spotify, PLAYLIST_EXTS, AUDIO_EXTS, IMAGE_EXTS, type SpotifyPlaylist, type SpotifyStatus, type ImportProgress, type Track, type Frame, type EqSettings, type PlayState } from "./api";
 import { icons } from "./icons";
 import { BAND_LABELS, BUILTIN_PRESETS, QUICK_SHAPES } from "./presets";
 import { Visualizer, VIZ_MODES, type VizMode } from "./visualizer";
 import { relocate } from "./relocate";
 import { baseName } from "./paths";
 import { isWindows, setupPlatform } from "./platform";
+import { ClassicSkin, classicDefaults, type ClassicConfig, type Command, type Heading, type Line } from "./classic/skin";
 import { genericCover, trackFallback, setDefaultCover, type DefaultCover } from "./covers";
 
 // ---------------------------------------------------------------------------
@@ -21,18 +22,31 @@ interface Playlist {
   tracks: Track[];
   /** Set when the playlist was imported from Spotify, so re-importing updates it. */
   spotifyId?: string;
+  /** Picture chosen for this playlist: a small square JPEG as a data URL. */
+  cover?: string;
+}
+
+/** How a view's songs are split under headings. */
+type GroupBy = "artist" | "album" | "letter";
+interface Grouping {
+  by: GroupBy;
+  /** Whether groups start folded; `flipped` lists the ones that differ. */
+  folded: boolean;
+  flipped: string[];
 }
 
 type ViewKey = "all" | "history" | "albums" | "artists" | `pl:${string}` | `album:${string}` | `artist:${string}`;
 type Accent = "orange" | "gold" | "teal" | "violet";
+/** "classic" is the Throwback skin (src/classic). */
+type Skin = "modern" | "classic";
 
 interface Settings {
+  skin: Skin;
   accent: Accent;
   seekStep: number;
   resume: boolean;
   showRight: boolean;
   miniMeter: boolean;
-  footer: boolean;
   /** Play songs that aren't on this computer through the Spotify app. */
   spotifyFill: boolean;
   /** Artwork for songs that have none. */
@@ -54,6 +68,8 @@ interface Persisted {
   /** Column positions, left to right; dragged by their titles. */
   colOrder: ColKey[];
   sort: SortSpec | null;
+  /** Grouping per view; views not listed are plain lists. */
+  grouping: Record<string, Grouping>;
   /** Left sidebar sections the person has folded away. */
   closedSections: string[];
   view: ViewKey;
@@ -74,6 +90,7 @@ interface Persisted {
   uiVersion?: number;
   settings: Settings;
   leftCollapsed: boolean;
+  classic: ClassicConfig;
 }
 
 const STORE_KEY = "llamp.state.v1";
@@ -88,6 +105,7 @@ function defaults(): Persisted {
     columns: ["n", "title", "artist", "album", "duration"],
     colOrder: ["n", "artist", "title", "album", "trackNo", "duration", "bitrate", "sampleRate", "format", "file"],
     sort: null,
+    grouping: {},
     closedSections: [],
     view: `pl:${first.id}`,
     queue: [],
@@ -106,7 +124,8 @@ function defaults(): Persisted {
     timeRemaining: false,
     uiVersion: 2,
     leftCollapsed: false,
-    settings: { accent: "orange", seekStep: 5, resume: true, showRight: true, miniMeter: true, footer: true, spotifyFill: true, cover: "navy" },
+    classic: classicDefaults(),
+    settings: { skin: "modern", accent: "orange", seekStep: 5, resume: true, showRight: true, miniMeter: true, spotifyFill: true, cover: "navy" },
   };
 }
 
@@ -117,6 +136,7 @@ function loadState(): Persisted {
       const d = defaults();
       const s: Persisted = { ...d, ...JSON.parse(raw) };
       s.settings = { ...d.settings, ...(s.settings ?? {}) };
+      s.classic = { ...d.classic, ...(s.classic ?? {}) };
       if (!Array.isArray(s.closedSections)) s.closedSections = [];
       // v2: the equalizer starts hidden so the playlist is the focus.
       if ((s.uiVersion ?? 1) < 2) Object.assign(s, { eqPanel: false, uiVersion: 2 });
@@ -181,6 +201,7 @@ function fmt(sec?: number | null) {
 
 let toastTimer = 0;
 function toast(msg: string) {
+  if (classic.active) return classic.notify(msg);
   const t = $("toast");
   t.textContent = msg;
   t.classList.add("show");
@@ -333,9 +354,12 @@ function colOrder(): ColKey[] {
 const visibleCols = () => colOrder().filter((k) => k === "n" || k === "title" || st.columns.includes(k));
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
-/** The view's tracks with their original positions, in the chosen sort order (no search filter). */
+/** The view's tracks with their original positions, grouped and in the chosen sort order (no search filter). */
 function ordered(v: ViewKey = st.view): { t: Track; i: number }[] {
   const list = viewTracks(v).map((t, i) => ({ t, i }));
+  return inGroups(sorted(list), v);
+}
+function sorted(list: { t: Track; i: number }[]) {
   const sort = st.sort;
   if (!sort || sort.key === "n") return list;
   const get = COLS[sort.key].value!;
@@ -347,6 +371,65 @@ function ordered(v: ViewKey = st.view): { t: Track; i: number }[] {
     const c = typeof x === "number" && typeof y === "number" ? x - y : collator.compare(String(x), String(y));
     return c * sort.dir || a.i - b.i;
   });
+}
+
+// --- Grouping: songs under artist, album or A to Z headings ----------------
+
+const GROUP_LABELS: Record<GroupBy, string> = { artist: "Artist", album: "Album", letter: "A to Z" };
+const canGroup = (v: ViewKey = st.view) => v === "all" || !!viewPlaylist(v);
+const groupingOf = (v: ViewKey = st.view): Grouping | undefined => (canGroup(v) ? st.grouping[v] : undefined);
+/** Songs can be dragged into place only while the list shows the playlist's own order. */
+const canReorder = () => !!viewPlaylist() && !st.sort && !search && !groupingOf();
+
+/** The heading a song goes under. */
+function groupName(t: Track, by: GroupBy): string {
+  if (by === "artist") return t.artist?.trim() || UNKNOWN_ARTIST;
+  if (by === "album") return t.album?.trim() || UNKNOWN_ALBUM;
+  const c = (t.artist?.trim() || t.title).normalize("NFD").charAt(0).toUpperCase();
+  return /[A-Z]/.test(c) ? c : /\d/.test(c) ? "0–9" : "Other";
+}
+const groupKey = (name: string) => name.toLowerCase();
+const LAST_GROUPS = new Set([UNKNOWN_ARTIST, UNKNOWN_ALBUM, "Other"].map(groupKey));
+
+/** Brings each group's songs together, headings in alphabetical order; keeps the order inside a group. */
+function inGroups(list: { t: Track; i: number }[], v: ViewKey) {
+  const by = groupingOf(v)?.by;
+  if (!by) return list;
+  const map = new Map<string, typeof list>();
+  for (const x of list) {
+    const k = groupKey(groupName(x.t, by));
+    const g = map.get(k);
+    g ? g.push(x) : map.set(k, [x]);
+  }
+  // The library has no order of its own, so albums there play in track order.
+  if (by === "album" && v === "all" && !st.sort) for (const g of map.values()) g.sort((a, b) => (a.t.trackNo ?? 999) - (b.t.trackNo ?? 999));
+  return [...map].sort(([a], [b]) => Number(LAST_GROUPS.has(a)) - Number(LAST_GROUPS.has(b)) || collator.compare(a, b)).flatMap(([, g]) => g);
+}
+
+function setGrouping(by: GroupBy | null) {
+  if (by) st.grouping[st.view] = { by, folded: false, flipped: [] };
+  else delete st.grouping[st.view];
+  selected.clear();
+  resyncQueue(st.view);
+  $("track-scroll").scrollTop = 0;
+  save();
+  renderRows();
+  renderSide();
+}
+function toggleGroup(key: string) {
+  const g = groupingOf();
+  if (!g) return;
+  g.flipped = g.flipped.includes(key) ? g.flipped.filter((k) => k !== key) : [...g.flipped, key];
+  save();
+  renderRows();
+}
+function foldAll(folded: boolean) {
+  const g = groupingOf();
+  if (!g) return;
+  Object.assign(g, { folded, flipped: [] });
+  $("track-scroll").scrollTop = 0;
+  save();
+  renderRows();
 }
 
 /** Keep the queue in step after the playlist it came from is edited. */
@@ -489,6 +572,11 @@ async function prev() {
     const i = (((st.queueIndex - k) % n) + n) % n;
     if (playable(st.queue[i])) return playIndex(i);
   }
+}
+
+/** The classic Play button: resumes when paused, otherwise starts the song again. */
+function playOrRestart() {
+  return current() ? (playState === "paused" ? player.play() : playIndex(st.queueIndex)) : playPause();
 }
 
 async function playPause() {
@@ -908,7 +996,7 @@ function renderNav() {
   const navItem = (p: Playlist) => {
     const k = `pl:${p.id}`;
     const playing = st.queueSource === k && playState === "playing";
-    return `<button data-view="${k}" title="${esc(p.name)}" class="${st.view === k ? "active" : ""}">${p.spotifyId ? icons.spotify : icons.list}<span class="name">${esc(p.name)}</span>${
+    return `<button data-view="${k}" title="${esc(p.name)}" class="${st.view === k ? "active" : ""}">${p.cover ? `<img class="pl-thumb" src="${p.cover}" alt="">` : p.spotifyId ? icons.spotify : icons.list}<span class="name">${esc(p.name)}</span>${
         playing ? '<span class="playing-dot"></span>' : `<span class="count">${p.tracks.length ? nf.format(p.tracks.length) : ""}</span>`
       }<span class="del" data-del="${p.id}" title="Delete playlist">✕</span></button>`;
   };
@@ -955,38 +1043,80 @@ function renderRows() {
   $("grid-view").hidden = !grid;
   $("track-table").hidden = grid;
   $("pl-back").hidden = !isGroupView();
+  document.querySelector(".list-head")!.classList.toggle("big", !!vp);
+  $<HTMLButtonElement>("pl-cover").disabled = !vp;
   if (grid) {
+    $("pl-group-box").hidden = $("pl-fold").hidden = true;
     $("pl-name").textContent = viewName(st.view);
     $<HTMLImageElement>("pl-art").src = genericCover(st.view, viewName(st.view));
     renderGrid();
     return;
   }
   rowsCache = filtered();
+  lines = withHeadings(rowsCache);
+  classic.refresh();
+  const g = groupingOf();
+  $("pl-group-box").hidden = !canGroup();
+  $<HTMLSelectElement>("pl-group").value = g?.by ?? "";
+  $("pl-fold").hidden = !g;
+  $("pl-fold").textContent = lines.some((l) => l.head && !l.head.folded) ? "Fold all" : "Unfold all";
   renderHeader();
   const tracks = viewTracks();
   $("track-table").classList.toggle("is-empty", tracks.length === 0);
-  $("track-rows").style.height = `${rowsCache.length * ROW_H}px`;
+  $("track-rows").style.height = `${lines.length * ROW_H}px`;
   paintRows(true);
   const total = tracks.reduce((a, t) => a + (t.duration ?? 0), 0);
   $("pl-info").textContent = tracks.length ? `${nf.format(tracks.length)} track${tracks.length > 1 ? "s" : ""} · ${fmt(total)}` : "Empty";
   const name = $("pl-name");
   if (name.getAttribute("contenteditable") !== "true") name.textContent = viewName(st.view);
   name.title = viewPlaylist() ? "Double-click to rename" : "";
-  setCover($<HTMLImageElement>("pl-art"), tracks.find((t) => !isRemote(t)), tracks.length ? undefined : genericCover(st.view, viewName(st.view)));
+  if (vp?.cover) $<HTMLImageElement>("pl-art").src = vp.cover;
+  else setCover($<HTMLImageElement>("pl-art"), tracks.find((t) => !isRemote(t)), tracks.length ? undefined : genericCover(st.view, viewName(st.view)));
 }
 
 // --- Virtualised track list: only the rows on screen exist in the page ----
 
 const ROW_H = 42;
+/** Every song in the view in playing order, including the ones inside folded groups. */
 let rowsCache: { t: Track; i: number }[] = [];
+/** What the list shows, line by line: songs, with a heading before each group. */
+let lines: Line[] = [];
+
+function withHeadings(rows: typeof rowsCache): Line[] {
+  const g = groupingOf();
+  if (!g) return rows.map(({ t, i }, k) => ({ t, i, n: k + 1 }));
+  const flipped = new Set(g.flipped);
+  const cur = current()?.path;
+  const out: Line[] = [];
+  let head: Heading | undefined;
+  rows.forEach(({ t, i }, k) => {
+    const name = groupName(t, g.by);
+    const key = groupKey(name);
+    if (head?.key !== key) {
+      // While searching, matches are never hidden inside a folded group.
+      head = { key, name, count: 0, duration: 0, folded: !search && flipped.has(key) !== g.folded, current: false, first: { t, i } };
+      out.push({ head });
+    }
+    head.count++;
+    head.duration += t.duration ?? 0;
+    if (t.path === cur) head.current = true;
+    if (!head.folded) out.push({ t, i, n: k + 1 });
+  });
+  return out;
+}
+
+function headHtml(h: Heading, k: number) {
+  const art = groupingOf()?.by === "letter" ? "" : coverImg(h.first.t);
+  return `<div class="ghead ${h.folded ? "folded" : ""} ${h.current ? "playing" : ""}" data-g="${esc(h.key)}" role="button" tabindex="0" aria-expanded="${!h.folded}" style="top:${k * ROW_H}px"><i class="chev"></i>${art}<b>${esc(h.name)}</b><span>${nf.format(h.count)} song${h.count === 1 ? "" : "s"} · ${fmt(h.duration)}</span></div>`;
+}
 let painted = "";
 
-function rowHtml({ t, i }: { t: Track; i: number }, k: number, cols: ColKey[], cur: Track | undefined, isCurView: boolean, draggable: boolean) {
+function rowHtml({ t, i, n }: { t: Track; i: number; n: number }, k: number, cols: ColKey[], cur: Track | undefined, isCurView: boolean, draggable: boolean) {
   const playing = cur && t.path === cur.path && (isCurView || st.view === "all");
   const cls = ["row", playing ? "playing" : "", selected.has(i) ? "sel" : "", isRemote(t) ? "remote" : "", unavailable(t) ? (spotifyReady() && spotifyUriOf(t) ? "via-spotify" : "missing") : ""].join(" ");
   const cells = cols
     .map((c) => {
-      if (c === "n") return `<span class="n">${playing ? icons.speaker : k + 1}</span>`;
+      if (c === "n") return `<span class="n">${playing ? icons.speaker : n}</span>`;
       const d = COLS[c];
       const tip = c === "title" ? ` title="${esc(t.title)}"` : c === "file" ? ` title="${esc(t.path)}"` : "";
       return `<span class="${d.right ? "r" : ""}"${tip}>${d.cell(t, i)}</span>`;
@@ -997,7 +1127,7 @@ function rowHtml({ t, i }: { t: Track; i: number }, k: number, cols: ColKey[], c
 
 function paintRows(force = false) {
   const sc = $("track-scroll");
-  const n = rowsCache.length;
+  const n = lines.length;
   const first = Math.max(0, Math.floor(sc.scrollTop / ROW_H) - 10);
   const last = Math.min(n, Math.ceil((sc.scrollTop + sc.clientHeight) / ROW_H) + 10);
   const key = `${first}:${last}:${n}`;
@@ -1006,9 +1136,12 @@ function paintRows(force = false) {
   const cols = visibleCols();
   const cur = current();
   const isCurView = st.queueSource === st.view || (!st.queueSource && st.view === "history");
-  const draggable = !!viewPlaylist() && !st.sort && !search;
+  const draggable = canReorder();
   let html = "";
-  for (let k = first; k < last; k++) html += rowHtml(rowsCache[k], k, cols, cur, isCurView, draggable);
+  for (let k = first; k < last; k++) {
+    const l = lines[k];
+    html += l.head ? headHtml(l.head, k) : rowHtml(l, k, cols, cur, isCurView, draggable);
+  }
   $("track-rows").innerHTML = html;
 }
 
@@ -1051,17 +1184,10 @@ async function renderNowPlaying() {
     if (t) setCover(img, t);
     else img.removeAttribute("src");
   }
-  renderStatus();
 }
 
 let rightTab: "next" | "history" = "history";
 
-function renderStatus() {
-  const t = current();
-  $("status-left").textContent = t ? [t.title, t.artist].filter(Boolean).join(" · ") : "Llamp";
-  const n = allTracks().length;
-  $("status-right").textContent = `${nf.format(n)} track${n === 1 ? "" : "s"} in library · Llamp ${APP_VERSION}`;
-}
 function renderSide() {
   const list = $("side-list");
   let items: { t: Track; action: string }[] = [];
@@ -1098,10 +1224,10 @@ function renderToggles() {
   $("eq-panel").classList.toggle("hidden", !st.eqPanel);
   document.querySelector(".viz-panel")!.classList.toggle("hidden", !st.vizOn);
   $("np-time").classList.toggle("remaining", st.timeRemaining && duration > 0);
+  classic.refresh();
 }
 
 function renderAll() {
-  renderStatus();
   renderNav();
   renderRows();
   renderSide();
@@ -1177,6 +1303,7 @@ function pushEq() {
   eqRaf = requestAnimationFrame(() => {
     const { enabled, preamp, gains } = st.eq;
     player.setEq({ enabled, preamp, gains });
+    classic.refresh();
     save();
   });
 }
@@ -1287,7 +1414,6 @@ function applySettings() {
   app.classList.toggle("left-collapsed", st.leftCollapsed);
   $("btn-left").title = st.leftCollapsed ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)";
   $("btn-right").title = cfg.showRight ? "Collapse panel (Ctrl+Shift+B)" : "Expand panel (Ctrl+Shift+B)";
-  app.classList.toggle("no-foot", !cfg.footer);
 }
 
 type SettingsPage = "appearance" | "playback" | "library" | "spotify" | "keys" | "about";
@@ -1311,8 +1437,14 @@ function renderSettings() {
   const c = st.settings;
   let html = "";
   if (settingsPage === "appearance") {
+    const skin = (id: Skin, name: string, desc: string) =>
+      `<button class="skin-card ${c.skin === id ? "on" : ""}" data-skin="${id}" role="radio" aria-checked="${c.skin === id}"><img src="/skins/${id}.png" alt=""><b>${name}</b><span>${desc}</span></button>`;
     html =
-      `<div class="set-row"><div class="lbl"><div>Accent colour</div><div>Used for highlights, sliders and the visualizer.</div></div><div class="swatches">${(Object.keys(ACCENTS) as Accent[])
+      `<div class="set-block"><label>Player skin</label><div class="skins" role="radiogroup" aria-label="Player skin">${skin("modern", "Modern", "Library, artwork and visualizer")}${skin("classic", "Throwback", "Compact late-90s player")}</div></div>` +
+      // The options below the size are for the modern skin only.
+      (classic.active
+        ? `<div class="set-row"><div class="lbl"><div>Throwback size</div><div>Original is the true 1990s pixel size.</div></div><select data-select="classicScale">${([[1, "Original"], [2, "Double"], [3, "Triple"]] as const).map(([v, l]) => `<option value="${v}" ${st.classic.scale === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>`
+        : `<div class="set-row"><div class="lbl"><div>Accent colour</div><div>Used for highlights, sliders and the visualizer.</div></div><div class="swatches">${(Object.keys(ACCENTS) as Accent[])
         .map((k) => `<button data-accent="${k}" class="${c.accent === k ? "on" : ""}" title="${ACCENTS[k].label}" style="background:linear-gradient(135deg,${ACCENTS[k].b},${ACCENTS[k].a})"></button>`)
         .join("")}</div></div>` +
       `<div class="set-row"><div class="lbl"><div>Cover for songs without artwork</div><div>Shown in lists, albums and the now-playing panel.</div></div><select data-select="cover">${[
@@ -1325,8 +1457,7 @@ function renderSettings() {
       toggleRow("vizOn", "Visualizer panel", "Show the visualizer above the playlist.", st.vizOn) +
       toggleRow("miniMeter", "Mini meter", "Small level meter in the now-playing card.", c.miniMeter) +
       toggleRow("showRight", "History and now playing column", "The column on the right of the window.", c.showRight) +
-      toggleRow("footer", "Status bar", "Thin bar along the bottom of the window.", c.footer) +
-      `<div class="set-row"><div class="lbl"><div>Visualizer style</div><div>Double-click the visualizer to cycle styles.</div></div><select data-select="vizMode">${VIZ_MODES.map((m) => `<option value="${m.id}" ${viz.mode === m.id ? "selected" : ""}>${m.label}</option>`).join("")}</select></div>`;
+      `<div class="set-row"><div class="lbl"><div>Visualizer style</div><div>Double-click the visualizer to cycle styles.</div></div><select data-select="vizMode">${VIZ_MODES.map((m) => `<option value="${m.id}" ${viz.mode === m.id ? "selected" : ""}>${m.label}</option>`).join("")}</select></div>`);
   } else if (settingsPage === "playback") {
     html =
       `<div class="set-row"><div class="lbl"><div>Seek step</div><div>How far the ← and → keys jump.</div></div><select data-select="seekStep">${[5, 10, 15, 30]
@@ -1402,10 +1533,12 @@ function wireSettings() {
     const acc = el.closest<HTMLElement>("[data-accent]");
     const tog = el.closest<HTMLElement>("[data-toggle]");
     const act = el.closest<HTMLElement>("[data-action]");
+    const skin = el.closest<HTMLElement>("[data-skin]");
+    if (skin) return void setSkin(skin.dataset.skin as Skin);
     if (acc) st.settings.accent = acc.dataset.accent as Accent;
     else if (tog) {
       const k = tog.dataset.toggle!;
-      if (k === "vizOn") (st.vizOn = !st.vizOn), (viz.enabled = st.vizOn);
+      if (k === "vizOn") (st.vizOn = !st.vizOn), (viz.enabled = st.vizOn && !classic.active);
       else if (k === "timeRemaining") st.timeRemaining = !st.timeRemaining;
       else if (k === "eqEnabled") $("eq-on").click();
       else (st.settings as unknown as Record<string, boolean>)[k] = !(st.settings as unknown as Record<string, boolean>)[k];
@@ -1450,6 +1583,7 @@ function wireSettings() {
       applySettings();
       renderAll();
     }
+    if (sel.dataset.select === "classicScale") classic.setScale(+sel.value as 1 | 2 | 3);
     if (sel.dataset.select === "vizMode") {
       viz.mode = st.vizMode = sel.value as VizMode;
       renderVizModes();
@@ -1672,6 +1806,7 @@ function wireTitlebar() {
 const viz = new Visualizer($<HTMLCanvasElement>("viz"), $<HTMLCanvasElement>("miniviz"));
 viz.mode = st.vizMode;
 viz.enabled = st.vizOn;
+const classic = makeClassic();
 
 function renderVizModes() {
   $("viz-modes").innerHTML = VIZ_MODES.map((m) => `<button data-mode="${m.id}" class="${viz.mode === m.id ? "active" : ""}">${m.label}</button>`).join("");
@@ -1702,6 +1837,7 @@ function onFrame(f: Frame) {
     setRangeFill(seek);
   }
   viz.push(f.spectrum, f.wave);
+  classic.frame(f, position, duration);
   if (prevState !== playState) {
     $("btn-play").innerHTML = playState === "playing" ? icons.pause : icons.play;
     renderNav();
@@ -1713,9 +1849,9 @@ function selectRow(i: number, e: MouseEvent | KeyboardEvent) {
   if (e.shiftKey && anchor >= 0) {
     // Ranges follow the order on screen, which may be sorted.
     selected = new Set();
-    const pos = (x: number) => rowsCache.findIndex((r) => r.i === x);
+    const pos = (x: number) => lines.findIndex((r) => r.i === x);
     const [a, b] = [pos(anchor), pos(i)].sort((x, y) => x - y);
-    for (let k = Math.max(0, a); k <= b; k++) selected.add(rowsCache[k].i);
+    for (let k = Math.max(0, a); k <= b; k++) if (lines[k].t) selected.add(lines[k].i!);
   } else if (e.ctrlKey || e.metaKey) {
     selected.has(i) ? selected.delete(i) : selected.add(i);
     anchor = i;
@@ -1726,6 +1862,20 @@ function selectRow(i: number, e: MouseEvent | KeyboardEvent) {
   // Update classes in place: rebuilding rows between the two clicks of a
   // double-click would swallow the dblclick event.
   $("track-rows").querySelectorAll<HTMLElement>(".row").forEach((r) => r.classList.toggle("sel", selected.has(+r.dataset.i!)));
+  classic.selectionChanged();
+}
+
+/** Moves a song (or the whole selection it belongs to) so it sits before position `to`. */
+function moveRows(pl: Playlist, from: number, to: number) {
+  const ids = selected.has(from) ? selected : new Set([from]);
+  const moving = pl.tracks.filter((_, i) => ids.has(i));
+  to -= [...ids].filter((i) => i < to).length;
+  pl.tracks = pl.tracks.filter((_, i) => !ids.has(i));
+  pl.tracks.splice(to, 0, ...moving);
+  selected = new Set(moving.map((_, k) => to + k));
+  resyncQueue(st.view);
+  save();
+  renderAll();
 }
 
 function removeSelected() {
@@ -1751,6 +1901,13 @@ function switchView(v: ViewKey) {
   renderAll();
 }
 
+function newPlaylist() {
+  const p: Playlist = { id: uid(), name: `Playlist ${st.playlists.length + 1}`, tracks: [] };
+  st.playlists.push(p);
+  switchView(`pl:${p.id}`);
+  return p;
+}
+
 function startRename() {
   const pl = viewPlaylist();
   if (!pl) return;
@@ -1770,6 +1927,98 @@ function startRename() {
     if (e.key === "Escape") ((h.textContent = pl.name), h.blur());
   };
   h.onblur = () => done(true);
+}
+
+interface MenuItem {
+  text: string;
+  action: () => void;
+}
+function showMenu(x: number, y: number, items: MenuItem[]) {
+  const ctx = $("ctx-menu");
+  ctx.replaceChildren(
+    ...items.map(({ text, action }) => {
+      const b = document.createElement("button");
+      b.textContent = text;
+      b.onclick = () => {
+        ctx.hidden = true;
+        action();
+      };
+      return b;
+    })
+  );
+  ctx.hidden = !items.length;
+  ctx.style.left = `${Math.min(x, innerWidth - ctx.offsetWidth - 8)}px`;
+  ctx.style.top = `${Math.min(y, innerHeight - ctx.offsetHeight - 8)}px`;
+}
+
+function rowItems(i: number): MenuItem[] {
+  const t = viewTracks()[i];
+  if (!t) return [];
+  const uri = t.spotifyUri ?? (isRemote(t) ? t.path : undefined);
+  const pl = viewPlaylist();
+  return [
+    ...(playable(t) ? [{ text: "Play", action: () => void playFromView(st.view, i) }] : []),
+    ...(unavailable(t)
+      ? [{ text: "Locate local file…", action: () => void locateTrack(t) }, { text: "Find missing songs in a folder…", action: () => void findMissing() }]
+      : []),
+    ...(uri ? [{ text: "Open in Spotify", action: () => void spotify.open(uri).catch((e) => toast(String(e))) }] : []),
+    ...(pl || st.view === "history" ? [{ text: `Remove from ${pl ? "playlist" : "history"}`, action: () => removeSelected() }] : []),
+  ];
+}
+function groupItems(key: string): MenuItem[] {
+  const by = groupingOf()?.by;
+  if (!by) return [];
+  const songs = rowsCache.filter(({ t }) => groupKey(groupName(t, by)) === key);
+  const first = songs.find(({ t }) => playable(t));
+  return [
+    ...(first ? [{ text: "Play from here", action: () => void playFromView(st.view, first.i) }] : []),
+    { text: "Select these songs", action: () => ((selected = new Set(songs.map((x) => x.i))), renderRows()) },
+    { text: "Fold all groups", action: () => foldAll(true) },
+    { text: "Unfold all groups", action: () => foldAll(false) },
+  ];
+}
+
+// --- Playlist covers ---------------------------------------------------------
+
+const COVER_PX = 480;
+function coverItems(pl: Playlist): MenuItem[] {
+  return [
+    { text: pl.cover ? "Change cover…" : "Choose cover…", action: () => void chooseCover(pl) },
+    ...(pl.cover
+      ? [{
+          text: "Remove cover",
+          action: () => {
+            delete pl.cover;
+            save();
+            renderAll();
+          },
+        }]
+      : []),
+  ];
+}
+/** Keeps a small square copy with the playlist, so the original can be moved or deleted. */
+async function chooseCover(pl: Playlist) {
+  const path = await openDialog({ multiple: false, filters: [{ name: "Pictures", extensions: IMAGE_EXTS }] });
+  if (!path || Array.isArray(path)) return;
+  try {
+    const img = new Image();
+    img.src = await library.readImage(path);
+    await img.decode();
+    const side = Math.min(img.naturalWidth, img.naturalHeight);
+    const c = document.createElement("canvas");
+    c.width = c.height = Math.min(COVER_PX, side);
+    const g = c.getContext("2d")!;
+    g.fillStyle = "#1f232a"; // shows through transparent pictures
+    g.fillRect(0, 0, c.width, c.height);
+    g.imageSmoothingQuality = "high";
+    g.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, c.width, c.height);
+    pl.cover = c.toDataURL("image/jpeg", 0.88);
+    save();
+    renderAll();
+  } catch (e) {
+    console.error("cover", e);
+    toast("Couldn’t open that picture");
+  }
 }
 
 function wire() {
@@ -1848,6 +2097,7 @@ function wire() {
         return;
       }
       st.playlists = st.playlists.filter((p) => p !== pl);
+      delete st.grouping[`pl:${pl.id}`];
       if (!st.playlists.length) st.playlists.push({ id: uid(), name: "My playlist", tracks: [] });
       if (st.view === `pl:${pl.id}`) st.view = `pl:${st.playlists[0].id}`;
       if (st.queueSource === `pl:${pl.id}`) st.queueSource = null;
@@ -1861,51 +2111,46 @@ function wire() {
   $("nav-lib").addEventListener("click", navClick);
   $("nav-playlists").addEventListener("click", navClick);
   $("nav-spotify").addEventListener("click", navClick);
+  for (const id of ["nav-playlists", "nav-spotify"])
+    $(id).addEventListener("contextmenu", (e) => {
+      const v = (e.target as HTMLElement).closest<HTMLElement>("[data-view]")?.dataset.view as ViewKey | undefined;
+      const pl = v && viewPlaylist(v);
+      if (!pl) return;
+      e.preventDefault();
+      showMenu(e.clientX, e.clientY, [...coverItems(pl), { text: "Rename", action: () => (switchView(v), startRename()) }]);
+    });
+  $("pl-cover").onclick = () => {
+    const pl = viewPlaylist();
+    if (!pl) return;
+    if (!pl.cover) return void chooseCover(pl);
+    const b = $("pl-cover").getBoundingClientRect();
+    showMenu(b.left, b.bottom + 6, coverItems(pl));
+  };
+  $("pl-group").addEventListener("change", (e) => {
+    setGrouping(((e.target as HTMLSelectElement).value || null) as GroupBy | null);
+    (e.target as HTMLSelectElement).blur();
+  });
+  $("pl-fold").onclick = () => foldAll(lines.some((l) => l.head && !l.head.folded));
   $("pl-fix").onclick = () => findMissing();
   $("pl-dupes").onclick = () => removeDuplicates();
 
   // Right-click a song: locate a missing file, open in Spotify, remove.
   const ctx = $("ctx-menu");
-  let ctxRow = -1;
   $("track-rows").addEventListener("contextmenu", (e) => {
+    const head = (e.target as HTMLElement).closest<HTMLElement>(".ghead");
     const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
-    if (!r) return;
+    if (!r && !head) return;
     e.preventDefault();
-    ctxRow = +r.dataset.i!;
-    if (!selected.has(ctxRow)) selectRow(ctxRow, e);
-    const t = viewTracks()[ctxRow];
-    const pl = viewPlaylist();
-    const uri = t?.spotifyUri ?? (isRemote(t) ? t?.path : undefined);
-    const items: string[] = [];
-    if (playable(t)) items.push('<button data-c="play">Play</button>');
-    if (unavailable(t)) items.push('<button data-c="locate">Locate local file…</button>', '<button data-c="find">Find missing songs in a folder…</button>');
-    if (uri) items.push('<button data-c="spotify">Open in Spotify</button>');
-    if (pl || st.view === "history") items.push("<hr>", `<button data-c="remove">Remove from ${pl ? "playlist" : "history"}</button>`);
-    ctx.innerHTML = items.join("");
-    ctx.hidden = false;
-    const w = ctx.offsetWidth;
-    const h = ctx.offsetHeight;
-    ctx.style.left = `${Math.min(e.clientX, innerWidth - w - 8)}px`;
-    ctx.style.top = `${Math.min(e.clientY, innerHeight - h - 8)}px`;
-  });
-  ctx.addEventListener("click", (e) => {
-    const c = (e.target as HTMLElement).closest<HTMLElement>("[data-c]")?.dataset.c;
-    ctx.hidden = true;
-    const t = viewTracks()[ctxRow];
-    if (!c || !t) return;
-    if (c === "play") playFromView(st.view, ctxRow);
-    else if (c === "locate") locateTrack(t);
-    else if (c === "find") findMissing();
-    else if (c === "spotify") spotify.open(t.spotifyUri ?? t.path).catch((err) => toast(String(err)));
-    else if (c === "remove") removeSelected();
+    if (head) return showMenu(e.clientX, e.clientY, groupItems(head.dataset.g!));
+    const i = +r!.dataset.i!;
+    if (!selected.has(i)) selectRow(i, e);
+    showMenu(e.clientX, e.clientY, rowItems(i));
   });
   document.addEventListener("mousedown", (e) => {
     if (!ctx.hidden && !(e.target as HTMLElement).closest("#ctx-menu")) ctx.hidden = true;
   });
   $("btn-new-pl").onclick = () => {
-    const p: Playlist = { id: uid(), name: `Playlist ${st.playlists.length + 1}`, tracks: [] };
-    st.playlists.push(p);
-    switchView(`pl:${p.id}`);
+    newPlaylist();
     startRename();
   };
   $("btn-add-files").onclick = () => addFilesDialog();
@@ -2029,7 +2274,18 @@ function wire() {
 
   // Track table
   const rows = $("track-rows");
+  rows.addEventListener("keydown", (e) => {
+    const h = (e.target as HTMLElement).closest<HTMLElement>(".ghead");
+    if (!h || (e.key !== "Enter" && e.key !== " ")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const key = h.dataset.g!;
+    toggleGroup(key);
+    rows.querySelector<HTMLElement>(`.ghead[data-g="${CSS.escape(key)}"]`)?.focus();
+  });
   rows.addEventListener("click", (e) => {
+    const h = (e.target as HTMLElement).closest<HTMLElement>(".ghead");
+    if (h) return toggleGroup(h.dataset.g!);
     const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
     if (!r) return;
     if (e.detail === 2) playFromView(st.view, +r.dataset.i!);
@@ -2054,18 +2310,9 @@ function wire() {
     e.preventDefault();
     const pl = viewPlaylist();
     const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
-    if (!pl || dragFrom < 0 || st.sort || search) return;
-    const ids = selected.has(dragFrom) ? [...selected].sort((a, b) => a - b) : [dragFrom];
-    let to = r ? +r.dataset.i! : pl.tracks.length;
-    const moving = ids.map((i) => pl.tracks[i]);
-    to -= ids.filter((i) => i < to).length;
-    pl.tracks = pl.tracks.filter((_, i) => !ids.includes(i));
-    pl.tracks.splice(to, 0, ...moving);
-    selected = new Set(moving.map((_, k) => to + k));
+    if (!pl || dragFrom < 0 || !canReorder()) return;
+    moveRows(pl, dragFrom, r ? +r.dataset.i! : pl.tracks.length);
     dragFrom = -1;
-    resyncQueue(st.view);
-    save();
-    renderAll();
   });
   rows.addEventListener("dragend", () => {
     dragFrom = -1;
@@ -2121,6 +2368,8 @@ function wire() {
   document.addEventListener("keydown", (e) => {
     const tgt = e.target as HTMLElement;
     if (e.ctrlKey && e.key === ",") return (e.preventDefault(), openSettings(!!$("settings").hidden));
+    const typing = tgt.matches("input[type=search], input[type=text], [contenteditable=true]");
+    if (classic.active && !typing && !document.querySelector(".modal:not([hidden])") && classic.key(e)) return;
     if (e.ctrlKey && e.key.toLowerCase() === "b") return (e.preventDefault(), e.shiftKey ? toggleRight() : toggleLeft());
     if (!$("sp-import").hidden) {
       if (e.key === "Escape") $("sp-import").hidden = true;
@@ -2130,7 +2379,7 @@ function wire() {
       if (e.key === "Escape") openSettings(false);
       return;
     }
-    if (tgt.matches("input[type=search], input[type=text], [contenteditable=true]")) {
+    if (typing) {
       if (e.key === "Escape") tgt.blur();
       return;
     }
@@ -2145,7 +2394,7 @@ function wire() {
     }
     switch (e.key.toLowerCase()) {
       case "z": prev(); break;
-      case "x": current() ? (playState === "paused" ? player.play() : playIndex(st.queueIndex)) : playPause(); break;
+      case "x": playOrRestart(); break;
       case "c": case " ": e.preventDefault(); playState === "playing" ? player.pause() : playPause(); break;
       case "v": player.stop(); break;
       case "b": next(); break;
@@ -2195,8 +2444,158 @@ async function loadLibraryFile() {
   setTimeout(() => checkGone(), 1500);
 }
 
+// ---------------------------------------------------------------------------
+// Throwback skin
+// ---------------------------------------------------------------------------
+
+async function setSkin(skin: Skin) {
+  if (st.settings.skin === skin) return;
+  st.settings.skin = skin;
+  openSettings(false);
+  if (skin === "classic") {
+    await enterClassic();
+    toast("Throwback skin on. Click the gold bolt for Settings");
+  } else {
+    viz.enabled = st.vizOn;
+    await classic.exit();
+    renderAll();
+  }
+  save();
+}
+async function enterClassic(startup = false) {
+  // This skin lists songs, so open what is playing instead of an album or artist grid.
+  if (isGridView()) st.view = st.queueSource && !isGridView(st.queueSource) ? st.queueSource : "all";
+  search = $<HTMLInputElement>("search").value = "";
+  viz.enabled = false;
+  await classic.enter(startup);
+  renderAll();
+}
+
+async function runClassic(c: Command) {
+  const pl = viewPlaylist();
+  const win = getCurrentWindow();
+  const pick = (ids: Iterable<number>) => ((selected = new Set(ids)), renderRows());
+  switch (c) {
+    case "prev": return prev();
+    case "play": return void playOrRestart();
+    case "pause": return playState === "stopped" ? undefined : playPause();
+    case "stop": return player.stop();
+    case "next": return next();
+    case "addFiles": return addFilesDialog();
+    case "addFolder": return addFolderDialog();
+    case "shuffle": $("btn-shuffle").click(); return classic.flash(`Shuffle: ${st.shuffle ? "on" : "off"}`, 1200);
+    case "repeat": $("btn-repeat").click(); return classic.flash(`Repeat: ${st.repeat}`, 1200);
+    case "time": return $("np-time").click();
+    case "settings": settingsPage = "appearance"; return openSettings(true);
+    case "modern": return setSkin("modern");
+    case "close": return win.close();
+    case "minimize": return win.minimize();
+    case "removeSelected": return removeSelected();
+    case "dupes": return removeDuplicates();
+    case "findMissing": return findMissing();
+    case "newPlaylist": return toast(`New playlist: ${newPlaylist().name}`);
+    case "savePlaylist": return pl ? exportPlaylist() : toast("Open a playlist to save it");
+    case "loadPlaylist": return importPlaylistDialog();
+    case "saveEqPreset": return $("eq-save").click();
+    case "selectAll": return pick(rowsCache.map((r) => r.i));
+    case "selectNone": return pick([]);
+    case "invert": return pick(rowsCache.filter((r) => !selected.has(r.i)).map((r) => r.i));
+    case "crop":
+    case "clear": {
+      if (!pl) return toast("Open a playlist to remove songs from it");
+      const keep = c === "crop" ? selected : new Set<number>();
+      if (c === "crop" && !keep.size) return toast("Select the songs to keep first");
+      const n = pl.tracks.length - keep.size;
+      if (!n) return;
+      if (!(await ask(`Remove ${nf.format(n)} song${n === 1 ? "" : "s"} from “${pl.name}”?`, "The songs stay in your library, and <b>files on your disk are not deleted.</b>", "Remove"))) return;
+      pl.tracks = pl.tracks.filter((_, i) => keep.has(i));
+      selected.clear();
+      resyncQueue(st.view);
+      save();
+      return renderAll();
+    }
+  }
+}
+
+function makeClassic() {
+  return new ClassicSkin({
+    get cfg() {
+      return st.classic;
+    },
+    save,
+    run: (c) => void runClassic(c),
+    current,
+    toggles: () => ({ shuffle: st.shuffle, repeat: st.repeat, remaining: st.timeRemaining, volume: st.muted ? 0 : st.volume }),
+    eq: () => st.eq,
+    setVolume: (v) => {
+      st.volume = v;
+      st.muted = false;
+      applyVolume();
+    },
+    setBalance: (v) => void player.setBalance(v),
+    seek: (s) => void player.seek(s),
+    setEqOn: (on) => st.eq.enabled !== on && $("eq-on").click(),
+    setBand: (i, v) => {
+      if (i < 0) preampSlider.set((st.eq.preamp = v));
+      else {
+        bandSliders[i].set((st.eq.gains[i] = v));
+        st.eq.preset = $<HTMLSelectElement>("eq-preset").value = "";
+      }
+      pushEq();
+    },
+    setEq: (preamp, gains, preset) => {
+      preampSlider.set((st.eq.preamp = preamp));
+      applyGains(gains, preset);
+    },
+    presets: () => [
+      ...Object.entries(BUILTIN_PRESETS).map(([name, gains]) => ({ name, gains, custom: false })),
+      ...Object.entries(st.customPresets).map(([name, gains]) => ({ name, gains, custom: true })),
+    ],
+    bands: BAND_LABELS,
+    rows: () => rowsCache,
+    lines: () => lines,
+    grouping: () => (canGroup() ? (groupingOf()?.by ?? "none") : null),
+    groupChoices: () => Object.entries(GROUP_LABELS).map(([by, label]) => ({ by, label })),
+    setGrouping: (by) => setGrouping(by as GroupBy | null),
+    toggleGroup,
+    foldAll,
+    selection: () => selected,
+    select: selectRow,
+    playRow: (i) => void playFromView(st.view, i),
+    canReorder,
+    move: (from, to) => {
+      const pl = viewPlaylist();
+      if (pl) moveRows(pl, from, to);
+    },
+    views: () => [
+      { key: "all", name: "All songs", group: "library" as const, active: st.view === "all" },
+      { key: "history", name: "Recently played", group: "library" as const, active: st.view === "history" },
+      ...st.playlists.map((p) => ({ key: `pl:${p.id}`, name: p.name, group: "playlists" as const, active: st.view === `pl:${p.id}` })),
+    ],
+    openView: (k) => {
+      switchView(k as ViewKey);
+      toast(viewName(st.view));
+    },
+    sortBy: (key) => {
+      st.sort = key ? { key, dir: st.sort?.key === key && st.sort.dir === 1 ? -1 : 1 } : null;
+      selected.clear();
+      resyncQueue(st.view);
+      save();
+      renderRows();
+    },
+    rowMenu: rowItems,
+    search: (q) => {
+      search = q;
+      renderRows();
+    },
+    isPlaying: (t) => t.path === current()?.path,
+    isUnavailable: unavailable,
+  });
+}
+
 async function main() {
   setupPlatform();
+  if (st.settings.skin === "classic") document.body.classList.add("classic"); // no flash of the modern skin
   await loadLibraryFile();
   wire();
   wireSettings();
@@ -2207,6 +2606,7 @@ async function main() {
   setupEq();
   applyVolume();
   renderAll();
+  if (st.settings.skin === "classic") await enterClassic(true);
   await library.onProgress(importUpdate);
   await player.onFrame(onFrame);
   await player.onEnded(() => next(true));

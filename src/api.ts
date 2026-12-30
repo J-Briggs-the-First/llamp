@@ -29,6 +29,8 @@ export interface Frame {
   position: number;
   duration: number | null;
   path: string | null;
+  /** Channels in the source file (1 = mono), when known. */
+  channels?: number | null;
   spectrum: number[];
   wave: number[];
 }
@@ -48,6 +50,8 @@ export const player = {
   stop: () => invoke<void>("player_stop"),
   seek: (seconds: number) => invoke<void>("player_seek", { seconds }),
   setVolume: (volume: number) => invoke<void>("player_set_volume", { volume }),
+  /** -1 is left only, 0 centre, 1 right only. */
+  setBalance: (balance: number) => invoke<void>("player_set_balance", { balance }),
   setEq: (eq: EqSettings) => invoke<void>("player_set_eq", { eq }),
   onFrame: (cb: (f: Frame) => void): Promise<UnlistenFn> => listen<Frame>("player://frame", (e) => cb(e.payload)),
   onEnded: (cb: () => void): Promise<UnlistenFn> => listen("player://ended", () => cb()),
@@ -89,10 +93,14 @@ export const library = {
   scan: (paths: string[]) => invoke<string[]>("library_scan", { paths }),
   readMeta: (paths: string[]) => invoke<Track[]>("library_read_meta", { paths }),
   cover: (path: string) => invoke<string | null>("library_cover", { path }),
+  /** A picture file as a data URL. Rejects anything that is not a picture. */
+  readImage: (path: string) => invoke<string>("image_read", { path }),
   startupPaths: () => invoke<string[]>("startup_paths"),
 };
 
 export const AUDIO_EXTS = ["mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "mp4", "aiff", "aif", "caf", "mka", "webm"];
+
+export const IMAGE_EXTS = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 export interface ImportedPlaylist {
   name: string;
