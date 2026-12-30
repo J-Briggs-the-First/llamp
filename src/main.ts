@@ -7,6 +7,8 @@ import { icons } from "./icons";
 import { BAND_LABELS, BUILTIN_PRESETS, QUICK_SHAPES } from "./presets";
 import { Visualizer, VIZ_MODES, type VizMode } from "./visualizer";
 import { relocate } from "./relocate";
+import { baseName } from "./paths";
+import { isWindows, setupPlatform } from "./platform";
 import { genericCover, trackFallback, setDefaultCover, type DefaultCover } from "./covers";
 
 // ---------------------------------------------------------------------------
@@ -306,7 +308,6 @@ interface ColDef {
   value?: (t: Track) => string | number | null | undefined;
   cell: (t: Track, i: number) => string;
 }
-const baseName = (p: string) => p.split("/").pop() ?? p;
 const COLS: Record<ColKey, ColDef> = {
   n: { label: "#", width: "44px", cell: (_t, i) => String(i + 1) },
   title: { label: "Title", width: "minmax(0, 2.2fr)", value: (t) => t.title, cell: (t) => `${esc(t.title)}${isRemote(t) ? '<span class="badge-sp">Spotify</span>' : ""}` },
@@ -1306,7 +1307,7 @@ function renderSettings() {
       ["Z", "Previous"], ["X", "Play / restart"], ["C or Space", "Pause / resume"], ["V", "Stop"], ["B", "Next"],
       ["S", "Shuffle"], ["R", "Repeat"], ["E", "Equalizer"], ["J", "Search"], ["L or Ctrl+O", "Add files"],
       ["← / →", `Seek ${c.seekStep} s`], ["↑ / ↓", "Volume"], ["Enter", "Play selected"], ["Delete", "Remove selected"],
-      ["Ctrl+,", "Settings"], ["Ctrl+B", "Collapse left sidebar"], ["Ctrl+Shift+B", "Show / hide right panel"], ["Media keys", "Work system-wide through MPRIS"],
+      ["Ctrl+,", "Settings"], ["Ctrl+B", "Collapse left sidebar"], ["Ctrl+Shift+B", "Show / hide right panel"], ["Media keys", isWindows ? "Work system-wide" : "Work system-wide through MPRIS"],
     ];
     html = `<div class="keys">${keys.map(([k, d]) => `<kbd>${k}</kbd><span>${d}</span>`).join("")}</div>`;
   } else {
@@ -1426,7 +1427,7 @@ async function importPlaylistFile(path: string) {
     const miss = pl.tracks.filter(unavailable).length;
     toast(`Imported “${imp.name}”: ${nf.format(tracks.length - miss)} of ${nf.format(tracks.length)} songs found${miss ? `, ${nf.format(miss)} greyed out` : ""}`);
   } catch (e) {
-    toast(`Could not import ${path.split("/").pop()}: ${e}`);
+    toast(`Could not import ${baseName(path)}: ${e}`);
   }
 }
 
@@ -1445,7 +1446,7 @@ async function exportPlaylist() {
   try {
     await plFiles.export(path, pl.name, pl.tracks.map(({ path, title, artist, duration }) => ({ path, title, artist, duration })));
     const skipped = pl.tracks.filter(isRemote).length;
-    toast(`Saved ${path.split("/").pop()}${skipped ? ` (${skipped} Spotify-only track${skipped === 1 ? "" : "s"} left out)` : ""}`);
+    toast(`Saved ${baseName(path)}${skipped ? ` (${skipped} Spotify-only track${skipped === 1 ? "" : "s"} left out)` : ""}`);
   } catch (e) {
     toast(`Export failed: ${e}`);
   }
@@ -2132,6 +2133,7 @@ async function loadLibraryFile() {
 }
 
 async function main() {
+  setupPlatform();
   await loadLibraryFile();
   wire();
   wireSettings();
