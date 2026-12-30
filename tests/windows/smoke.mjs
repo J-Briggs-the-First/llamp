@@ -1,5 +1,5 @@
 // Installs the freshly built Llamp on a Windows machine, uses it through its own
-// window, and uninstalls it. Run by .github/workflows/windows.yml.
+// window (through a build that differs only in its debugging port), and uninstalls it. Run by .github/workflows/windows.yml.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -61,7 +61,7 @@ let app, browser, page, log = "";
 
 async function start(...args) {
   log = "";
-  app = spawn(exe, args, { env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=9333" } });
+  app = spawn(exe, args);
   app.stderr.on("data", (d) => (log += d));
   browser = await until("window opens", () => chromium.connectOverCDP("http://127.0.0.1:9333"), 60000);
   page = await until("page loads", () => browser.contexts()[0].pages().find((p) => p.url().includes("tauri.localhost")));
@@ -78,12 +78,31 @@ const has = (rows, ...names) => rows.length === names.length && rows.every((r, i
 const smtc = (action = "") =>
   execFileSync("powershell", ["-NoProfile", "-File", path.join(root, "tests/windows/media-session.ps1"), action], { encoding: "utf8" }).trim();
 
+const desktop = (file) =>
+  execFileSync("powershell", ["-NoProfile", "-Command", `Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+    $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $i.Save('${path.join(out, file)}')`]);
+
 try {
-  const dir = path.join(root, "src-tauri/target/release/bundle/nsis");
+  const dir = path.join(root, "built/llamp-windows-installer");
   const setup = path.join(dir, fs.readdirSync(dir).find((f) => f.endsWith("-setup.exe")));
   await step("installs without asking for an administrator", () => {
     execFileSync(setup, ["/S"]);
     assert.ok(fs.existsSync(exe), `${exe} missing`);
+  });
+
+  await step("the installed app opens its window and stays open", async () => {
+    const real = spawn(exe);
+    const title = () => execFileSync("powershell", ["-NoProfile", "-Command", `(Get-Process -Id ${real.pid}).MainWindowTitle`], { encoding: "utf8" }).trim();
+    await until("window", () => title() === "Llamp", 30000);
+    await sleep(6000);
+    desktop("installed-app.png");
+    assert.equal(real.exitCode, null);
+    const gone = new Promise((r) => real.once("exit", r));
+    execFileSync("taskkill", ["/PID", String(real.pid), "/T", "/F"]);
+    await gone;
+    await sleep(1000);
+    fs.copyFileSync(path.join(root, "built/test-build-not-for-use/llamp.exe"), exe);
   });
 
   await step("opens a folder given on the command line", async () => {
@@ -159,6 +178,9 @@ try {
   });
 } catch (e) {
   await page?.screenshot({ path: path.join(out, "failure.png") }).catch(() => {});
+  try {
+    desktop("failure-desktop.png");
+  } catch {}
   console.error(`${e.stack}\n--- app output ---\n${log}`);
   app?.kill();
   process.exit(1);
