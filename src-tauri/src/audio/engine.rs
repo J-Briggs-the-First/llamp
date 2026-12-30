@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
@@ -45,6 +45,8 @@ pub struct Status {
     pub position: f64,
     pub duration: Option<f64>,
     pub path: Option<String>,
+    /// Channels in the source file (1 = mono), when known.
+    pub channels: Option<usize>,
 }
 
 pub enum Event {
@@ -58,6 +60,8 @@ pub struct Shared {
     eq: Mutex<EqParams>,
     eq_ver: AtomicU64,
     volume: AtomicU32,
+    /// -1 (left) ..= 1 (right).
+    balance: AtomicU32,
     paused: AtomicBool,
     played_frames: AtomicU64,
     pub device_rate: AtomicU32,
@@ -71,6 +75,7 @@ struct Info {
     base_offset: f64,
     duration: Option<f64>,
     path: Option<String>,
+    channels: Option<usize>,
 }
 
 enum Cmd {
@@ -95,12 +100,13 @@ impl Engine {
             eq: Mutex::new(EqParams::default()),
             eq_ver: AtomicU64::new(1),
             volume: AtomicU32::new(0.8f32.to_bits()),
+            balance: AtomicU32::new(0f32.to_bits()),
             paused: AtomicBool::new(true),
             played_frames: AtomicU64::new(0),
             device_rate: AtomicU32::new(48000),
             scope: Mutex::new(VecDeque::from(vec![0.0; SCOPE_LEN])),
             eof: AtomicBool::new(false),
-            info: Mutex::new(Info { state: PlayState::Stopped, base_offset: 0.0, duration: None, path: None }),
+            info: Mutex::new(Info { state: PlayState::Stopped, base_offset: 0.0, duration: None, path: None, channels: None }),
         });
 
         let (rate_tx, rate_rx) = crossbeam_channel::bounded(1);
@@ -144,6 +150,11 @@ impl Engine {
     pub fn set_volume(&self, v: f32) {
         self.shared.volume.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
+    /// Stereo balance: -1 is left only, 0 centre, 1 right only.
+    pub fn set_balance(&self, b: f32) {
+        let b = if b.is_finite() { b.clamp(-1.0, 1.0) } else { 0.0 };
+        self.shared.balance.store(b.to_bits(), Ordering::Relaxed);
+    }
     pub fn set_eq(&self, p: EqParams) {
         *self.shared.eq.lock() = p;
         self.shared.eq_ver.fetch_add(1, Ordering::Release);
@@ -162,11 +173,30 @@ impl Shared {
         if let Some(d) = info.duration {
             position = position.min(d);
         }
-        Status { state: info.state, position, duration: info.duration, path: info.path.clone() }
+        Status { state: info.state, position, duration: info.duration, path: info.path.clone(), channels: info.channels }
     }
 
     pub fn is_playing(&self) -> bool {
         self.info.lock().state == PlayState::Playing
+    }
+
+    /// Moves to an output with another sample rate, keeping the position. What was
+    /// already decoded for the old rate (under a quarter second) is skipped.
+    fn change_rate(&self, rate: u32) {
+        let old = self.device_rate.load(Ordering::Relaxed);
+        if old == rate {
+            return;
+        }
+        let buffered = {
+            let mut buf = self.buf.lock();
+            let n = buf.len() / 2;
+            buf.clear();
+            n
+        };
+        let mut info = self.info.lock();
+        let played = self.played_frames.swap(0, Ordering::Relaxed) + buffered as u64;
+        info.base_offset += played as f64 / old.max(1) as f64;
+        self.device_rate.store(rate, Ordering::Relaxed);
     }
 
     fn clear_buffer(&self) {
@@ -178,6 +208,11 @@ impl Shared {
 // ---------------------------------------------------------------------------
 // Output side
 // ---------------------------------------------------------------------------
+
+/// Turning the balance to one side fades the other; the near side keeps its level.
+fn balance_gains(b: f32) -> (f32, f32) {
+    (1.0 - b.max(0.0), 1.0 + b.min(0.0))
+}
 
 /// Fills `out` (interleaved stereo) from the shared buffer, applying EQ and volume.
 fn render(shared: &Shared, eq: &mut Equalizer, eq_ver: &mut u64, out: &mut [f32]) {
@@ -209,8 +244,10 @@ fn render(shared: &Shared, eq: &mut Equalizer, eq_ver: &mut u64, out: &mut [f32]
     eq.process(&mut out[..filled]);
     let vol = f32::from_bits(shared.volume.load(Ordering::Relaxed));
     let gain = vol * vol; // perceptual taper
-    for s in out[..filled].iter_mut() {
-        *s = (*s * gain).clamp(-1.0, 1.0);
+    let (left, right) = balance_gains(f32::from_bits(shared.balance.load(Ordering::Relaxed)));
+    for f in out[..filled].chunks_exact_mut(2) {
+        f[0] = (f[0] * gain * left).clamp(-1.0, 1.0);
+        f[1] = (f[1] * gain * right).clamp(-1.0, 1.0);
     }
     if let Some(mut scope) = shared.scope.try_lock() {
         for f in out[..filled].chunks_exact(2) {
@@ -222,32 +259,64 @@ fn render(shared: &Shared, eq: &mut Equalizer, eq_ver: &mut u64, out: &mut [f32]
 }
 
 fn run_output(shared: Arc<Shared>, rate_tx: Sender<u32>) {
-    match open_device(shared.clone()) {
-        Ok((stream, rate)) => {
-            let _ = rate_tx.send(rate);
-            // Keep the stream alive for the life of the process.
-            let _stream = stream;
-            loop {
+    let mut first = true;
+    loop {
+        // The stream reports here when its device goes away.
+        let (lost_tx, lost_rx) = crossbeam_channel::bounded(1);
+        let opened = open_device(shared.clone(), lost_tx);
+        if let Ok((_, rate, _)) = &opened {
+            if first {
+                let _ = rate_tx.send(*rate);
+            } else {
+                shared.change_rate(*rate);
+            }
+        } else if first {
+            let _ = rate_tx.send(48000);
+        }
+        match opened {
+            // Linux sound servers move the stream themselves: keep it for the life of the process.
+            Ok(_stream) if !FOLLOW_DEVICE => loop {
                 thread::park();
+            },
+            Ok((_stream, _, name)) => {
+                // Until the device is unplugged or another one becomes the default.
+                while let Err(RecvTimeoutError::Timeout) = lost_rx.recv_timeout(Duration::from_secs(1)) {
+                    if default_device_name().is_some_and(|n| n != name) {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                if first {
+                    eprintln!("[llamp] no audio output ({e}); using a silent clock so playback still advances");
+                }
+                let rate = shared.device_rate.load(Ordering::Relaxed).max(1);
+                let mut eq = Equalizer::new(rate as f32);
+                let mut ver = 0;
+                let mut block = vec![0f32; 1024 * 2];
+                let period = Duration::from_secs_f64(1024.0 / rate as f64);
+                let since = Instant::now();
+                // Look for a sound card again every couple of seconds.
+                while !FOLLOW_DEVICE || since.elapsed() < Duration::from_secs(2) {
+                    render(&shared, &mut eq, &mut ver, &mut block);
+                    thread::sleep(period);
+                }
             }
         }
-        Err(e) => {
-            eprintln!("[llamp] no audio output ({e}); using a silent clock so playback still advances");
-            let rate = 48000u32;
-            let _ = rate_tx.send(rate);
-            let mut eq = Equalizer::new(rate as f32);
-            let mut ver = 0;
-            let mut block = vec![0f32; 1024 * 2];
-            let period = Duration::from_secs_f64(1024.0 / rate as f64);
-            loop {
-                render(&shared, &mut eq, &mut ver, &mut block);
-                thread::sleep(period);
-            }
-        }
+        first = false;
     }
 }
 
-fn open_device(shared: Arc<Shared>) -> anyhow::Result<(cpal::Stream, u32)> {
+/// WASAPI streams stay on the device they were opened on, so on Windows Llamp
+/// itself moves to the new default when headphones are plugged in or removed.
+const FOLLOW_DEVICE: bool = cfg!(windows);
+
+fn default_device_name() -> Option<String> {
+    cpal::default_host().default_output_device()?.name().ok()
+}
+
+/// Opens the default output: the stream, its sample rate and the device name.
+fn open_device(shared: Arc<Shared>, lost: Sender<()>) -> anyhow::Result<(cpal::Stream, u32, String)> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or_else(|| anyhow::anyhow!("no default output device"))?;
     let supported = device.default_output_config()?;
@@ -255,17 +324,17 @@ fn open_device(shared: Arc<Shared>) -> anyhow::Result<(cpal::Stream, u32)> {
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
     let stream = match format {
-        cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, shared)?,
-        cpal::SampleFormat::I16 => build_stream::<i16>(&device, &config, shared)?,
-        cpal::SampleFormat::U16 => build_stream::<u16>(&device, &config, shared)?,
-        cpal::SampleFormat::I32 => build_stream::<i32>(&device, &config, shared)?,
+        cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, shared, lost)?,
+        cpal::SampleFormat::I16 => build_stream::<i16>(&device, &config, shared, lost)?,
+        cpal::SampleFormat::U16 => build_stream::<u16>(&device, &config, shared, lost)?,
+        cpal::SampleFormat::I32 => build_stream::<i32>(&device, &config, shared, lost)?,
         other => anyhow::bail!("unsupported sample format {other:?}"),
     };
     stream.play()?;
-    Ok((stream, rate))
+    Ok((stream, rate, device.name().unwrap_or_default()))
 }
 
-fn build_stream<T>(device: &cpal::Device, config: &cpal::StreamConfig, shared: Arc<Shared>) -> anyhow::Result<cpal::Stream>
+fn build_stream<T>(device: &cpal::Device, config: &cpal::StreamConfig, shared: Arc<Shared>, lost: Sender<()>) -> anyhow::Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
@@ -293,7 +362,10 @@ where
                 }
             }
         },
-        |err| eprintln!("[llamp] output stream error: {err}"),
+        move |err| {
+            eprintln!("[llamp] output stream error: {err}");
+            let _ = lost.try_send(());
+        },
         None,
     )?;
     Ok(stream)
@@ -307,12 +379,13 @@ struct Track {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
-    resampler: Option<Resampler>,
+    /// With the output rate it was made for.
+    resampler: Option<(u32, Resampler)>,
     scratch: Vec<f32>,
     out: Vec<f32>,
 }
 
-fn open_track(path: &Path) -> anyhow::Result<(Track, Option<f64>)> {
+fn open_track(path: &Path) -> anyhow::Result<(Track, Option<f64>, Option<usize>)> {
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -341,6 +414,7 @@ fn open_track(path: &Path) -> anyhow::Result<(Track, Option<f64>)> {
     Ok((
         Track { format, decoder, track_id, resampler: None, scratch: Vec::new(), out: Vec::new() },
         duration,
+        params.channels.map(|c| c.count()),
     ))
 }
 
@@ -385,7 +459,10 @@ impl Track {
                 self.scratch.push(l);
                 self.scratch.push(r);
             }
-            let rs = self.resampler.get_or_insert_with(|| Resampler::new(spec.rate, device_rate));
+            if self.resampler.as_ref().is_some_and(|(r, _)| *r != device_rate) {
+                self.resampler = None;
+            }
+            let (_, rs) = self.resampler.get_or_insert_with(|| (device_rate, Resampler::new(spec.rate, device_rate)));
             rs.process(&self.scratch, &mut self.out);
             return Ok(Step::Data);
         }
@@ -397,7 +474,7 @@ impl Track {
             SeekTo::Time { time: Time::from(secs), track_id: Some(self.track_id) },
         )?;
         self.decoder.reset();
-        if let Some(r) = self.resampler.as_mut() {
+        if let Some((_, r)) = self.resampler.as_mut() {
             r.reset();
         }
         let tb = self.format.tracks().iter().find(|t| t.id == self.track_id).and_then(|t| t.codec_params.time_base);
@@ -438,12 +515,13 @@ fn run_decoder(shared: Arc<Shared>, rx: Receiver<Cmd>, on_event: impl Fn(Event))
                     shared.clear_buffer();
                     shared.eof.store(false, Ordering::Relaxed);
                     match open_track(&path) {
-                        Ok((t, duration)) => {
+                        Ok((t, duration, channels)) => {
                             track = Some(t);
                             ended_sent = false;
                             let mut info = shared.info.lock();
                             info.base_offset = 0.0;
                             info.duration = duration;
+                            info.channels = channels;
                             info.path = Some(path.to_string_lossy().into_owned());
                             info.state = if autoplay { PlayState::Playing } else { PlayState::Paused };
                             shared.paused.store(!autoplay, Ordering::Relaxed);
@@ -454,6 +532,7 @@ fn run_decoder(shared: Arc<Shared>, rx: Receiver<Cmd>, on_event: impl Fn(Event))
                             info.state = PlayState::Stopped;
                             info.path = Some(path.to_string_lossy().into_owned());
                             info.duration = None;
+                            info.channels = None;
                             drop(info);
                             on_event(Event::Error(format!("Could not open {}: {e}", path.display())));
                         }
@@ -524,5 +603,40 @@ fn run_decoder(shared: Arc<Shared>, rx: Receiver<Cmd>, on_event: impl Fn(Event))
             shared.info.lock().state = PlayState::Stopped;
             on_event(Event::Ended);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_output_keeps_position() {
+        // Hand-made state: no threads, so nothing else moves the clock.
+        let shared = Shared {
+            buf: Mutex::new(VecDeque::from(vec![0.0; 44100])), // half a second
+            eq: Mutex::new(EqParams::default()),
+            eq_ver: AtomicU64::new(1),
+            volume: AtomicU32::new(0),
+            balance: AtomicU32::new(0),
+            paused: AtomicBool::new(false),
+            played_frames: AtomicU64::new(44100 * 10),
+            device_rate: AtomicU32::new(44100),
+            scope: Mutex::new(VecDeque::new()),
+            eof: AtomicBool::new(false),
+            info: Mutex::new(Info { state: PlayState::Playing, base_offset: 5.0, duration: None, path: None, channels: None }),
+        };
+        shared.change_rate(96000);
+        assert!((shared.status().position - 15.5).abs() < 1e-6);
+        shared.played_frames.store(96000, Ordering::Relaxed);
+        assert!((shared.status().position - 16.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn balance_fades_only_the_far_side() {
+        assert_eq!(balance_gains(0.0), (1.0, 1.0));
+        assert_eq!(balance_gains(-1.0), (1.0, 0.0));
+        assert_eq!(balance_gains(1.0), (0.0, 1.0));
+        assert_eq!(balance_gains(0.25), (0.75, 1.0));
     }
 }

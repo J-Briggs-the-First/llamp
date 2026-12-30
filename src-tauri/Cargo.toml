@@ -33,6 +33,7 @@ base64 = "0.22"
 tauri-plugin-dialog = "2.9.0"
 anyhow = "1.0.105"
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+tokio = { version = "1", features = ["sync", "time"] }
 sha2 = "0.10"
 rand = "0.8"
 percent-encoding = "2.3.2"

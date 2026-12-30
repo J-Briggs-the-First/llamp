@@ -1,0 +1,36 @@
+/* Throwback skin: canvases hold the artwork, transparent buttons sit on top. */
+body.classic { background: #000; }
+body.classic > .app { display: none; }
+body.classic .modal { backdrop-filter: none; background: rgba(5, 6, 8, 0.78); }
+body.classic .toast { display: none; }
+
+#classic { --s: 2; position: fixed; top: 0; left: 0; width: calc(275px * var(--s)); cursor: default; font-family: Arial, "Liberation Sans", Helvetica, sans-serif; }
+.cw { position: relative; overflow: hidden; }
+.cw canvas { display: block; image-rendering: -webkit-optimize-contrast; image-rendering: crisp-edges; image-rendering: pixelated; }
+.cw > canvas { width: 100%; height: 100%; }
+.cl-layer { position: absolute; inset: 0; pointer-events: none; }
+.cl-layer > *, .cl-bottom > * { pointer-events: auto; }
+.cl-layer .hit { position: absolute; left: calc(var(--x) * var(--s) * 1px); top: calc(var(--y) * var(--s) * 1px); width: calc(var(--w) * var(--s) * 1px); height: calc(var(--h) * var(--s) * 1px); padding: 0; cursor: default; touch-action: none; }
+.cl-layer .hit:focus-visible { outline: 1px solid #fff; outline-offset: 0; }
+.cl-layer .hit.grip { cursor: ns-resize; }
+.cl-layer .hit.scroll { height: calc((var(--plh) - 58) * var(--s) * 1px); }
+
+.cl-mq { position: absolute; left: calc(110px * var(--s)); top: calc(24px * var(--s)); width: calc(155px * var(--s)); height: calc(12px * var(--s)); overflow: hidden; pointer-events: none !important; }
+.cl-mq span { display: inline-block; white-space: pre; color: #00e81c; font-size: calc(8px * var(--s)); line-height: calc(12px * var(--s)); }
+
+.cl-list { position: absolute; left: calc(12px * var(--s)); top: calc(20px * var(--s)); width: calc(244px * var(--s)); height: calc((var(--plh) - 58) * var(--s) * 1px); overflow: hidden; touch-action: none; }
+.cl-row { display: flex; gap: calc(6px * var(--s)); height: calc(13px * var(--s)); padding: 0 calc(3px * var(--s)); color: #00e81c; font-size: calc(9px * var(--s)); line-height: calc(13px * var(--s)); }
+.cl-row span:first-child { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cl-row.cur { color: #fff; }
+.cl-row.sel { background: #1420b8; }
+.cl-row.gone { color: #4f6b53; }
+.cl-row.head { color: #e3c77c; background: #14151f; }
+.cl-row.head.cur { color: #fff; }
+.cl-row.drop { box-shadow: inset 0 1px #fff; }
+.cl-row.drop-end { box-shadow: inset 0 -1px #fff; }
+.cl-empty { padding: calc(10px * var(--s)); text-align: center; color: #2f8a3b; font-size: calc(9px * var(--s)); }
+.cl-jump { position: absolute; left: calc(12px * var(--s)); top: calc((var(--plh) - 54) * var(--s) * 1px); width: calc(244px * var(--s)); height: calc(16px * var(--s)); padding: 0 calc(4px * var(--s)); border: 1px solid #e3c77c; border-radius: 0; background: #000; color: #00e81c; font: calc(9px * var(--s)) Arial, "Liberation Sans", sans-serif; outline: none !important; }
+
+.cl-bottom { position: absolute; left: 0; right: 0; bottom: 0; height: calc(38px * var(--s)); pointer-events: none; }
+.cl-stack { position: absolute; left: calc(var(--x) * var(--s) * 1px); bottom: calc(12px * var(--s)); width: calc(22px * var(--s)); height: calc(var(--n) * 18px * var(--s)); box-shadow: 0 0 0 1px #12131e, calc(-2px * var(--s)) 0 0 0 #e3c77c; z-index: 2; }
+.cl-stack .hit canvas { width: 100%; height: 100%; }

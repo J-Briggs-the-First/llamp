@@ -20,6 +20,8 @@ export interface Track {
   missing?: boolean;
   /** The Spotify track this entry came from, kept after it is matched to a local file. */
   spotifyUri?: string;
+  /** Album art address on Spotify, for songs with no local file. */
+  image?: string | null;
 }
 
 export interface Frame {
@@ -27,6 +29,8 @@ export interface Frame {
   position: number;
   duration: number | null;
   path: string | null;
+  /** Channels in the source file (1 = mono), when known. */
+  channels?: number | null;
   spectrum: number[];
   wave: number[];
 }
@@ -39,14 +43,22 @@ export interface EqSettings {
 
 export const player = {
   load: (path: string, autoplay = true) => invoke<void>("player_load", { path, autoplay }),
+  /** Plays a song through the Spotify app; the other controls then apply to it. */
+  loadSpotify: (uri: string, title: string, duration: number | null, autoplay = true) => invoke<void>("player_load_spotify", { uri, title, duration, autoplay }),
   play: () => invoke<void>("player_play"),
   pause: () => invoke<void>("player_pause"),
   stop: () => invoke<void>("player_stop"),
   seek: (seconds: number) => invoke<void>("player_seek", { seconds }),
   setVolume: (volume: number) => invoke<void>("player_set_volume", { volume }),
+  /** -1 is left only, 0 centre, 1 right only. */
+  setBalance: (balance: number) => invoke<void>("player_set_balance", { balance }),
   setEq: (eq: EqSettings) => invoke<void>("player_set_eq", { eq }),
   onFrame: (cb: (f: Frame) => void): Promise<UnlistenFn> => listen<Frame>("player://frame", (e) => cb(e.payload)),
   onEnded: (cb: () => void): Promise<UnlistenFn> => listen("player://ended", () => cb()),
+  /** Something the person should know that isn't a failed song. */
+  onNotice: (cb: (msg: string) => void): Promise<UnlistenFn> => listen<string>("player://notice", (e) => cb(e.payload)),
+  onSpotify: (cb: (d: { uri: string; image: string | null; device: string | null }) => void): Promise<UnlistenFn> =>
+    listen<{ uri: string; image: string | null; device: string | null }>("player://spotify", (e) => cb(e.payload)),
   onError: (cb: (msg: string) => void): Promise<UnlistenFn> => listen<string>("player://error", (e) => cb(e.payload)),
 };
 
@@ -56,7 +68,7 @@ export type MediaControl =
   | { action: "setPosition"; seconds: number }
   | { action: "setVolume"; volume: number };
 
-/** System media controls (MPRIS on Linux). */
+/** System media controls (MPRIS on Linux, the media flyout on Windows). */
 export const media = {
   setTrack: (t: Track) =>
     invoke<void>("media_set_track", { title: t.title, artist: t.artist ?? null, album: t.album ?? null, duration: t.duration ?? null, path: t.path }),
@@ -81,10 +93,14 @@ export const library = {
   scan: (paths: string[]) => invoke<string[]>("library_scan", { paths }),
   readMeta: (paths: string[]) => invoke<Track[]>("library_read_meta", { paths }),
   cover: (path: string) => invoke<string | null>("library_cover", { path }),
+  /** A picture file as a data URL. Rejects anything that is not a picture. */
+  readImage: (path: string) => invoke<string>("image_read", { path }),
   startupPaths: () => invoke<string[]>("startup_paths"),
 };
 
 export const AUDIO_EXTS = ["mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "mp4", "aiff", "aif", "caf", "mka", "webm"];
+
+export const IMAGE_EXTS = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 export interface ImportedPlaylist {
   name: string;
@@ -103,6 +119,8 @@ export const PLAYLIST_EXTS = ["m3u", "m3u8", "pls", "xspf"];
 
 export interface SpotifyStatus {
   connected: boolean;
+  /** Signed in with permission to control playback (older sign-ins lack it). */
+  canPlay: boolean;
   user: string | null;
   clientId: string;
   redirectUri: string;
@@ -121,6 +139,7 @@ export interface SpotifyTrack {
   album: string | null;
   duration: number | null;
   trackNo: number | null;
+  image: string | null;
 }
 
 export const spotify = {
@@ -129,6 +148,7 @@ export const spotify = {
   disconnect: () => invoke<void>("spotify_disconnect"),
   playlists: () => invoke<SpotifyPlaylist[]>("spotify_playlists"),
   tracks: (id: string) => invoke<SpotifyTrack[]>("spotify_playlist_tracks", { id }),
+  search: (title: string, artist: string) => invoke<SpotifyTrack[]>("spotify_search", { title, artist }),
   open: (uri: string) => invoke<void>("spotify_open", { uri }),
 };
 
