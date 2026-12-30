@@ -1,6 +1,6 @@
 //! System media controls: MPRIS on Linux (media keys, GNOME/KDE panels,
-//! MPRIS controller apps), and the same API later maps to Windows SMTC and
-//! macOS Now Playing.
+//! MPRIS controller apps), System Media Transport Controls on Windows (media
+//! keys, volume flyout, lock screen). macOS Now Playing can follow.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,7 +34,18 @@ pub struct Media {
 
 impl Media {
     pub fn new(app: &AppHandle) -> Self {
-        let config = PlatformConfig { display_name: "Llamp", dbus_name: "llamp", hwnd: None };
+        // Windows ties media controls to a window; without one souvlaki panics.
+        #[cfg(windows)]
+        let hwnd = match app.get_webview_window("main").and_then(|w| w.hwnd().ok()) {
+            Some(h) => Some(h.0),
+            None => {
+                eprintln!("[llamp] media controls unavailable: no main window");
+                return Self { controls: Mutex::new(None), last: Mutex::new((None, 0.0)) };
+            }
+        };
+        #[cfg(not(windows))]
+        let hwnd = None;
+        let config = PlatformConfig { display_name: "Llamp", dbus_name: "llamp", hwnd };
         let controls = match MediaControls::new(config) {
             Ok(mut c) => {
                 let handle = app.clone();
@@ -94,13 +105,18 @@ impl Media {
         }
     }
 
+    /// Only MPRIS has a per-player volume.
+    #[cfg(target_os = "linux")]
     pub fn set_volume(&self, v: f64) {
         if let Some(c) = self.controls.lock().as_mut() {
             let _ = c.set_volume(v);
         }
     }
 
-    /// Called ~60x a second; only talks to D-Bus when the state changes,
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_volume(&self, _v: f64) {}
+
+    /// Called ~60x a second; only talks to the system when the state changes,
     /// the position jumps (seek), or once a second while playing.
     pub fn update(&self, state: PlayState, position: f64) {
         let mut last = self.last.lock();

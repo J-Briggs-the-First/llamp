@@ -64,7 +64,7 @@ export type MediaControl =
   | { action: "setPosition"; seconds: number }
   | { action: "setVolume"; volume: number };
 
-/** System media controls (MPRIS on Linux). */
+/** System media controls (MPRIS on Linux, the media flyout on Windows). */
 export const media = {
   setTrack: (t: Track) =>
     invoke<void>("media_set_track", { title: t.title, artist: t.artist ?? null, album: t.album ?? null, duration: t.duration ?? null, path: t.path }),

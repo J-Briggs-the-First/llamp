@@ -1,6 +1,7 @@
-// Run: npx tsc --ignoreConfig src/relocate.ts --outDir /tmp/reloc --module es2020 --target es2020 && node tests/relocate.test.mjs
+// Run: node tests/relocate.test.mjs (Node 22.18 or newer)
 import assert from "node:assert/strict";
-const { relocate } = await import("/tmp/reloc/relocate.js");
+const { relocate } = await import("../src/relocate.ts");
+const { baseName } = await import("../src/paths.ts");
 
 const files = [
   "/home/me/Music/Aurora Vale/First Light/01.mp3",
@@ -25,4 +26,16 @@ assert.equal(r.get(missing[2]), files[4]);
 assert.equal(r.get(missing[3]), files[5]);
 assert.equal(r.has(missing[4]), false);
 assert.equal(r.has(missing[5]), false);
+
+// Windows paths, including a library that came from Linux and one on a network share.
+const winFiles = ["D:\\Music\\Aurora Vale\\First Light\\01.mp3", "D:\\Music\\Aurora Vale\\First Light\\02.mp3", "D:\\Music\\Delta Moth\\Second\\01.mp3", "D:\\Music\\Delta Moth\\Second\\02.mp3"];
+for (const root of ["C:\\Users\\me\\Music\\", "\\\\nas\\music\\", "/home/me/Music/"]) {
+  const sep = root.startsWith("/") ? "/" : "\\";
+  const old = [["Aurora Vale", "First Light", "02.mp3"], ["Delta Moth", "Second", "01.mp3"]].map((p) => root + p.join(sep));
+  const w = relocate(old, winFiles);
+  assert.equal(w.get(old[0]), winFiles[1], root);
+  assert.equal(w.get(old[1]), winFiles[2], root);
+}
+assert.equal(baseName("C:\\Music\\a.mp3"), "a.mp3");
+assert.equal(baseName("/home/me/AC\\DC.mp3"), "AC\\DC.mp3");
 console.log("relocate: all checks passed");

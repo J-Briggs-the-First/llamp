@@ -1,7 +1,7 @@
 # Llamp
 
 A modern, clean-room music player inspired by the classic desktop players of the late 90s.
-Rust audio core, TypeScript UI, built on [Tauri 2](https://tauri.app). Ubuntu first; Windows,
+Rust audio core, TypeScript UI, built on [Tauri 2](https://tauri.app). Ubuntu and Windows;
 macOS, Android and iOS later from the same codebase.
 
 > Llamp is an original project. It contains no code, artwork or trademarks from Winamp or
@@ -35,10 +35,10 @@ macOS, Android and iOS later from the same codebase.
   skips them over the Web API, so a mixed playlist runs straight through. Songs missing from local playlists are looked up by
   artist, title and length. Spotify plays its own sound, so the equalizer and visualizer don't apply. Turn it off in Settings › Spotify
 - Custom title bar with settings; collapse buttons inside each sidebar (Ctrl+B left, Ctrl+Shift+B right); play / pause always in the centre
-- MPRIS: media keys, desktop media widgets and controllers such as Empress
+- MPRIS: media keys, desktop media widgets and controllers such as Empress. On Windows, media keys and the volume flyout
 - Open with: `llamp song.mp3 ~/Music/Album` adds and plays them
 - Everything is remembered between launches. The library, playlists and history are kept in
-  `~/.local/share/app.llamp.player/library.json`; settings stay in the web view's storage
+  `~/.local/share/app.llamp.player/library.json` (Windows: `%APPDATA%\app.llamp.player\library.json`); settings stay in the web view's storage
 
 ### Keyboard
 
@@ -70,6 +70,19 @@ pnpm tauri build --debug --no-bundle
 xvfb-run -a dbus-run-session -- node tests/spotify/mixed.mjs straight
 ```
 
+## Build on Windows
+
+Install Rust (with the Visual Studio C++ build tools), Node 22 and pnpm, then:
+
+```powershell
+pnpm install
+pnpm tauri build --bundles nsis   # src-tauri\target\release\bundle\nsis\Llamp_<version>_x64-setup.exe
+```
+
+`.github/workflows/windows.yml` does the same for every pull request and for `main`: it builds the
+installer (artifact `llamp-windows-installer`), installs it, uses the app and uninstalls it.
+The installer needs no administrator rights. It isn't code-signed yet, so Windows SmartScreen warns the first time.
+
 ## Layout
 
 ```
@@ -93,4 +106,4 @@ src/styles.css                   default dark skin
    Milkdrop-style presets (butterchurn), media library with artists and albums, MPRIS media keys,
    global hotkeys, gapless and crossfade, ReplayGain, internet radio.
 3. **Spotify plugin** (Premium account, Spotify developer terms), last.fm scrobbling.
-4. **Windows and macOS builds**, then Android and iOS.
+4. **Windows** (in progress: installer builds), macOS, then Android and iOS.

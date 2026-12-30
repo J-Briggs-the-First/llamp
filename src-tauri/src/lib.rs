@@ -257,7 +257,8 @@ pub fn run() {
             let raw = req.uri().path().trim_start_matches('/').to_string();
             std::thread::spawn(move || {
                 let path = percent_encoding::percent_decode_str(&raw).decode_utf8_lossy().into_owned();
-                let path = if path.starts_with('/') { path } else { format!("/{path}") };
+                // Windows paths ("C:\\Music", "\\\\nas\\music") are already absolute.
+                let path = if cfg!(windows) || path.starts_with('/') { path } else { format!("/{path}") };
                 let res = match library::cover_bytes(&path) {
                     Some((mime, bytes)) => tauri::http::Response::builder()
                         .header("Content-Type", mime)

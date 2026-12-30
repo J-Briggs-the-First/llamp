@@ -65,14 +65,62 @@ fn resolve(entry: &str, base: &Path) -> Option<PathBuf> {
     let raw = if let Some(rest) = entry.strip_prefix("file://") {
         // file:///home/x or file://localhost/home/x
         let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        percent_decode_str(rest).decode_utf8_lossy().into_owned()
+        let rest = percent_decode_str(rest).decode_utf8_lossy().into_owned();
+        if cfg!(windows) { windows_file_url(&rest) } else { rest }
     } else if entry.contains("://") {
         return None; // streams and web URLs are not imported
     } else {
         entry.replace('\\', "/")
     };
     let p = PathBuf::from(&raw);
-    Some(if p.is_absolute() { p } else { base.join(p) })
+    let p = if p.is_absolute() { p } else { base.join(p) };
+    #[cfg(windows)]
+    let p = tidy(p);
+    Some(p)
+}
+
+/// What follows "file://" on Windows: "/C:/Music/a.mp3" or "server/share/a.mp3".
+fn windows_file_url(rest: &str) -> String {
+    let drive = |s: &str| s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.as_bytes().get(1) == Some(&b':');
+    match rest.strip_prefix('/') {
+        Some(r) if drive(r) => r.to_string(),
+        None if !drive(rest) => format!("//{rest}"),
+        _ => rest.to_string(),
+    }
+}
+
+/// Spells a path the way folder scanning does (backslashes, no "..", letter case
+/// as on disk), so a playlist entry and a library song compare equal.
+#[cfg(windows)]
+fn tidy(p: PathBuf) -> PathBuf {
+    use std::path::Component;
+    // Components keep a "//nas/music" prefix as written, so turn the slashes first.
+    let p = PathBuf::from(p.to_string_lossy().replace('/', "\\"));
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    let Ok(real) = std::fs::canonicalize(&out) else { return out };
+    // Only the spelling is taken from the real path, from the file name upwards. Where the two
+    // part ways (a link, a mapped drive, a short "RUNNER~1" name) the path stays as given.
+    let mut names: Vec<_> = out.components().map(|c| c.as_os_str().to_os_string()).collect();
+    for (mine, disk) in names.iter_mut().rev().zip(real.components().rev()) {
+        let Component::Normal(disk) = disk else { break };
+        if mine.to_string_lossy().to_lowercase() != disk.to_string_lossy().to_lowercase() {
+            break;
+        }
+        *mine = disk.to_os_string();
+    }
+    if let Some(drive) = names.first_mut().filter(|n| n.to_string_lossy().ends_with(':')) {
+        drive.make_ascii_uppercase();
+    }
+    names.iter().collect()
 }
 
 fn xml_unescape(s: &str) -> String {
@@ -205,6 +253,37 @@ pub fn export_m3u(path: &Path, name: &str, tracks: &[ExportTrack]) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_file_urls() {
+        assert_eq!(windows_file_url("/C:/Music/a.mp3"), "C:/Music/a.mp3");
+        assert_eq!(windows_file_url("C:/Music/a.mp3"), "C:/Music/a.mp3");
+        assert_eq!(windows_file_url("nas/music/a.mp3"), "//nas/music/a.mp3");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_entries_match_scanned_paths() {
+        let dir = std::env::temp_dir().join("llamp-pl-win");
+        let music = dir.join("Music");
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::write(music.join("Song.mp3"), b"x").unwrap();
+        let scanned = crate::library::scan(&[music.to_string_lossy().into_owned()]);
+        let base = music.as_path();
+        let full = scanned[0].clone();
+        for entry in [
+            "Song.mp3".to_string(),
+            r"..\Music\Song.mp3".into(),
+            "./song.MP3".into(),
+            full.clone(),
+            full.replacen("C:", "c:", 1),
+            full[2..].to_string(), // "\Users\..." without the drive
+            format!("file:///{}", full.replace('\\', "/")),
+        ] {
+            assert_eq!(resolve(&entry, base).unwrap().to_string_lossy(), full, "{entry}");
+        }
+        assert_eq!(resolve("file://nas/music/a.mp3", base).unwrap().to_string_lossy(), r"\\nas\music\a.mp3");
+    }
 
     #[test]
     fn reads_all_formats() {
