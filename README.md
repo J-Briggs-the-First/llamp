@@ -16,7 +16,9 @@ macOS, Android and iOS later from the same codebase.
 - Shuffle, repeat all / one, elapsed or remaining time (click the clock), Up next and History
 - GPU visualizer (WebGL2): Spectrum, Halo and Scope modes, plus a mini meter in the now-playing card
 - Cover art from tags or `cover.jpg` / `folder.jpg`; songs without art show a pixel-art llama with headphones (navy or neon, or a generated cover: Settings › Appearance)
-- Songs, Albums and Artists views (artists use their album art), History and Up next, status bar
+- Songs, Albums and Artists views (artists use their album art), History and Up next
+- Your own cover for each playlist (click the cover on its page, or right-click it in the sidebar)
+- Group a playlist or all songs by artist, album or first letter; fold groups by clicking their headings
 - Large collections: Add folder scans and reads tags on all CPU cores with a progress window
   (percentage, songs added, time left, Cancel). Lists draw only the rows on screen, so 150,000 songs scroll smoothly
 - No duplicates: a song already in the library (same file, or same artist, title, album and length) is not added

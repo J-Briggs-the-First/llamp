@@ -115,16 +115,28 @@
 
         <section class="panel list-panel">
           <div class="list-head">
-            <img class="art" id="pl-art" alt="" />
+            <button class="pl-cover" id="pl-cover" aria-label="Change cover"><img class="art" id="pl-art" alt="" /><span>Change cover</span></button>
+            <div class="list-info">
             <div>
               <button class="back" id="pl-back" hidden>‹ Back</button>
               <h2 id="pl-name" spellcheck="false">Playlist</h2>
               <div class="muted" id="pl-info"></div>
             </div>
-            <div class="spacer"></div>
+            <div class="list-actions">
+            <label class="group-by" id="pl-group-box">Group by
+              <select id="pl-group">
+                <option value="">None</option>
+                <option value="artist">Artist</option>
+                <option value="album">Album</option>
+                <option value="letter">A to Z</option>
+              </select>
+            </label>
+            <button class="btn small" id="pl-fold" hidden>Fold all</button>
             <button class="btn small" id="pl-fix" hidden title="Look for the greyed-out songs in your library, or in a folder you choose">Find missing</button>
             <button class="btn small" id="pl-dupes" hidden title="Keep one copy of each song">Remove duplicates</button>
             <button class="btn small" id="pl-export" title="Save this playlist as an M3U8 file">Export</button>
+            </div>
+            </div>
           </div>
           <div class="table" id="track-table" tabindex="0">
             <div class="thead" id="thead"></div>
@@ -156,10 +168,6 @@
           <div class="muted" id="np-big-artist"></div>
         </div>
       </aside>
-      <footer class="statusbar">
-        <span id="status-left">Llamp</span>
-        <span id="status-right"></span>
-      </footer>
     </div>
 
     <!-- Settings -->

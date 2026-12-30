@@ -49,6 +49,19 @@ export interface Row {
   /** Position in the view, used by every host call. */
   i: number;
 }
+/** A group's heading in a grouped list. */
+export interface Heading {
+  key: string;
+  name: string;
+  count: number;
+  duration: number;
+  folded: boolean;
+  /** The song being played is in this group. */
+  current: boolean;
+  first: Row;
+}
+/** One line of the list: a heading, or a song and its number. */
+export type Line = { head: Heading; t?: undefined; i?: undefined; n?: undefined } | (Row & { n: number; head?: undefined });
 export type Command =
   | "prev" | "play" | "pause" | "stop" | "next" | "addFiles" | "addFolder" | "shuffle" | "repeat" | "time" | "settings" | "modern" | "close" | "minimize"
   | "removeSelected" | "crop" | "clear" | "dupes" | "selectAll" | "selectNone" | "invert" | "findMissing" | "newPlaylist" | "savePlaylist" | "loadPlaylist" | "saveEqPreset";
@@ -68,7 +81,16 @@ export interface ClassicHost {
   setEq(preamp: number, gains: number[], preset: string): void;
   presets(): { name: string; gains: number[]; custom: boolean }[];
   bands: string[];
+  /** Every song in the view, including those in folded groups. */
   rows(): Row[];
+  /** The list as shown. */
+  lines(): Line[];
+  /** The active grouping, "none", or null where songs can't be grouped. */
+  grouping(): string | null;
+  groupChoices(): { by: string; label: string }[];
+  setGrouping(by: string | null): void;
+  toggleGroup(key: string): void;
+  foldAll(folded: boolean): void;
   selection(): Set<number>;
   select(i: number, e: MouseEvent): void;
   playRow(i: number): void;
@@ -689,13 +711,15 @@ export class ClassicSkin {
 
     const rowAt = (e: MouseEvent) => {
       const k = this.top + Math.floor((e.clientY - this.list.getBoundingClientRect().top) / (this.rowH() * this.host.cfg.scale));
-      return { k, row: this.host.rows()[k] as Row | undefined };
+      return { k, line: this.host.lines()[k] as Line | undefined };
     };
     let from = -1;
     let startK = -1;
     let last = { i: -1, at: 0 };
     this.list.addEventListener("pointerdown", (e) => {
-      const { k, row } = rowAt(e);
+      const { k, line } = rowAt(e);
+      if (line?.head) return e.button === 0 ? this.host.toggleGroup(line.head.key) : undefined;
+      const row = line;
       if (!row) return e.button === 0 ? this.host.run("selectNone") : undefined;
       if (e.button === 2) {
         if (!this.host.selection().has(row.i)) this.host.select(row.i, e);
@@ -720,7 +744,7 @@ export class ClassicSkin {
       const y = (e.clientY - this.list.getBoundingClientRect().top) / (this.rowH() * this.host.cfg.scale);
       if (y < 0) this.scrollTo(this.top - 1);
       else if (y > this.visible()) this.scrollTo(this.top + 1);
-      const k = clamp(this.top + Math.round(y), 0, this.host.rows().length);
+      const k = clamp(this.top + Math.round(y), 0, this.host.lines().length);
       const at = Math.floor(this.top + y) === startK ? -1 : k;
       if (at !== this.dropAt) (this.dropAt = at), this.paintRows();
     });
@@ -736,8 +760,8 @@ export class ClassicSkin {
     this.list.addEventListener("pointercancel", drop(false));
     this.list.addEventListener("contextmenu", (e) => {
       e.preventDefault();
-      const { row } = rowAt(e);
-      if (row) this.popup(this.host.rowMenu(row.i));
+      const { line } = rowAt(e);
+      if (line) this.popup(line.head ? this.groupMenu() : this.host.rowMenu(line.i));
     });
     this.panes.pl.el.addEventListener("wheel", (e) => {
       if (this.host.cfg.shade.pl) return;
@@ -769,6 +793,7 @@ export class ClassicSkin {
       ]],
       misc: ["Sort and more", [
         [["SORT"], "Sort the list", () => this.sortMenu()],
+        [["GROUP"], "Group the list by artist, album or letter", () => this.popup(this.groupMenu())],
         [["FIND"], "Jump to a song (J)", () => this.startSearch()],
         [["LOST"], "Find missing songs", run("findMissing")],
       ]],
@@ -842,6 +867,17 @@ export class ClassicSkin {
     this.stack?.remove();
     this.stack = null;
   }
+  private groupMenu(): MenuItems {
+    const now = this.host.grouping();
+    const on = now != null && now !== "none";
+    return [
+      { text: "No groups", checked: !on, enabled: now != null, action: () => this.host.setGrouping(null) },
+      ...this.host.groupChoices().map(({ by, label }) => ({ text: `Group by ${label}`, checked: by === now, enabled: now != null, action: () => this.host.setGrouping(by) })),
+      SEP,
+      { text: "Fold all", enabled: on, action: () => this.host.foldAll(true) },
+      { text: "Unfold all", enabled: on, action: () => this.host.foldAll(false) },
+    ];
+  }
   private sortMenu() {
     const by = (text: string, k: Parameters<ClassicHost["sortBy"]>[0]) => ({ text, action: () => this.host.sortBy(k) });
     this.popup([by("Sort by title", "title"), by("Sort by artist", "artist"), by("Sort by album", "album"), by("Sort by length", "duration"), by("Sort by file name", "file"), SEP, by("Original order", null)]);
@@ -869,7 +905,7 @@ export class ClassicSkin {
 
   private rowH = () => 13;
   private visible = () => Math.floor((this.host.cfg.plH - A.PL_TOP - A.PL_BOTTOM) / this.rowH());
-  private maxTop = () => Math.max(0, this.host.rows().length - this.visible());
+  private maxTop = () => Math.max(0, this.host.lines().length - this.visible());
   private scrollTo(k: number) {
     const t = clamp(k, 0, this.maxTop());
     if (t === this.top) return;
@@ -878,7 +914,7 @@ export class ClassicSkin {
   }
   private showCurrent() {
     const t = this.host.current();
-    const k = t ? this.host.rows().findIndex((r) => r.t.path === t.path) : -1;
+    const k = t ? this.host.lines().findIndex((r) => r.t?.path === t.path) : -1;
     if (k >= 0 && (k < this.top || k >= this.top + this.visible())) this.top = clamp(k - (this.visible() >> 1), 0, this.maxTop());
     this.paintRows();
   }
@@ -890,22 +926,29 @@ export class ClassicSkin {
   }
   private paintRows() {
     this.dirty.add("pl");
-    const rows = this.host.rows();
+    const rows = this.host.lines();
     const sel = this.host.selection();
     const n = Math.min(rows.length - this.top, this.visible());
     this.list.replaceChildren(
       ...Array.from({ length: Math.max(0, n) }, (_, j) => {
         const k = this.top + j;
-        const { t, i } = rows[k];
+        const line = rows[k];
         const d = document.createElement("div");
+        const [a, b] = [document.createElement("span"), document.createElement("span")];
+        d.append(a, b);
+        if (line.head) {
+          const h = line.head;
+          d.className = `cl-row head ${h.current ? "cur" : ""}`;
+          a.textContent = `${h.folded ? "+" : "-"} ${h.name} (${h.count})`;
+          b.textContent = mmss(h.duration);
+          return d;
+        }
+        const { t, i } = line;
         d.setAttribute("role", "option");
         d.setAttribute("aria-selected", String(sel.has(i)));
         d.className = ["cl-row", sel.has(i) ? "sel" : "", this.host.isPlaying(t) ? "cur" : "", this.host.isUnavailable(t) ? "gone" : "", this.dropAt === k ? "drop" : "", this.dropAt === k + 1 && j === n - 1 ? "drop-end" : ""].join(" ");
-        const a = document.createElement("span");
-        a.textContent = `${k + 1}. ${trackLabel(t)}`;
-        const b = document.createElement("span");
+        a.textContent = `${line.n}. ${trackLabel(t)}`;
         b.textContent = t.duration ? mmss(t.duration) : "";
-        d.append(a, b);
         return d;
       })
     );

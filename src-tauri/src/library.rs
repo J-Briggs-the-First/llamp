@@ -119,6 +119,46 @@ pub fn cover(path: &str) -> Option<String> {
     Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
+const MAX_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
+
+/// The picture type, going by the file's first bytes rather than its name.
+fn image_mime(b: &[u8]) -> Option<&'static str> {
+    match b {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [b'B', b'M', ..] => Some("image/bmp"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// A picture file as a data URL, for playlist covers.
+pub fn read_image(path: &str) -> Result<String, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > MAX_IMAGE_BYTES {
+        return Err("picture is too large".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mime = image_mime(&bytes).ok_or("not a picture")?;
+    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::image_mime;
+
+    #[test]
+    fn only_pictures_are_accepted() {
+        assert_eq!(image_mime(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
+        assert_eq!(image_mime(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+        assert_eq!(image_mime(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(image_mime(b"RIFF\0\0\0\0WAVEfmt "), None);
+        assert_eq!(image_mime(b"root:x:0:0"), None);
+        assert_eq!(image_mime(b""), None);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Bulk import with progress, for whole music collections
 // ---------------------------------------------------------------------------

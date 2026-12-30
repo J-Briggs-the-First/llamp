@@ -85,10 +85,14 @@ export const library = {
   scan: (paths: string[]) => invoke<string[]>("library_scan", { paths }),
   readMeta: (paths: string[]) => invoke<Track[]>("library_read_meta", { paths }),
   cover: (path: string) => invoke<string | null>("library_cover", { path }),
+  /** A picture file as a data URL. Rejects anything that is not a picture. */
+  readImage: (path: string) => invoke<string>("image_read", { path }),
   startupPaths: () => invoke<string[]>("startup_paths"),
 };
 
 export const AUDIO_EXTS = ["mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "mp4", "aiff", "aif", "caf", "mka", "webm"];
+
+export const IMAGE_EXTS = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 export interface ImportedPlaylist {
   name: string;

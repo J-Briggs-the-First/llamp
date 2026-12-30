@@ -195,6 +195,11 @@ async fn library_cover(path: String) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || library::cover(&path)).await.ok().flatten()
 }
 
+#[tauri::command]
+async fn image_read(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || library::read_image(&path)).await.map_err(|e| e.to_string())?
+}
+
 /// Streams playback position and visualizer data to the UI at ~60 fps.
 fn spawn_frame_emitter(app: AppHandle) {
     thread::Builder::new()
@@ -283,6 +288,7 @@ pub fn run() {
             library_scan,
             library_read_meta,
             library_cover,
+            image_read,
             library_scan_bulk,
             library_read_meta_bulk,
             library_cancel,
