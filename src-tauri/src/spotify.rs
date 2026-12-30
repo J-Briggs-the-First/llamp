@@ -1,4 +1,4 @@
-//! Spotify playlist import through the Web API.
+//! Spotify sign-in, playlist import and Web API calls (playback: spotify_player.rs).
 //!
 //! Uses the Authorization Code flow with PKCE, so only a Client ID is needed
 //! (no secret is stored). The redirect is a one-shot listener on
@@ -20,8 +20,24 @@ use tauri_plugin_opener::OpenerExt;
 
 pub const REDIRECT_PORT: u16 = 8898;
 pub const REDIRECT_PATH: &str = "/callback";
-const SCOPES: &str = "playlist-read-private playlist-read-collaborative user-read-private";
+const SCOPES: &str = "playlist-read-private playlist-read-collaborative user-read-private user-read-playback-state user-modify-playback-state";
+/// Needed to play songs in the Spotify app; sign-ins from before 0.9 lack it.
+const PLAY_SCOPE: &str = "user-modify-playback-state";
 const API: &str = "https://api.spotify.com/v1";
+
+fn api_base() -> String {
+    // Debug builds can talk to the simulated Spotify in tests/spotify.
+    #[cfg(debug_assertions)]
+    if let Ok(u) = std::env::var("LLAMP_TEST_SPOTIFY_API") {
+        return u;
+    }
+    API.to_string()
+}
+
+fn http() -> &'static reqwest::Client {
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default())
+}
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct Stored {
@@ -30,12 +46,16 @@ struct Stored {
     refresh_token: String,
     expires_at: u64,
     user: Option<String>,
+    #[serde(default)]
+    scope: String,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub connected: bool,
+    /// Signed in with permission to control playback.
+    pub can_play: bool,
     pub user: Option<String>,
     pub client_id: String,
     pub redirect_uri: String,
@@ -59,6 +79,7 @@ pub struct SpotifyTrack {
     pub album: Option<String>,
     pub duration: Option<f64>,
     pub track_no: Option<u32>,
+    pub image: Option<String>,
 }
 
 pub fn redirect_uri() -> String {
@@ -95,7 +116,8 @@ fn save(app: &AppHandle, s: &Stored) -> Result<(), String> {
 
 pub fn status(app: &AppHandle) -> Status {
     let s = load(app);
-    Status { connected: !s.refresh_token.is_empty(), user: s.user, client_id: s.client_id, redirect_uri: redirect_uri() }
+    let connected = !s.refresh_token.is_empty();
+    Status { connected, can_play: connected && s.scope.split(' ').any(|x| x == PLAY_SCOPE), user: s.user, client_id: s.client_id, redirect_uri: redirect_uri() }
 }
 
 pub fn disconnect(app: &AppHandle) -> Result<(), String> {
@@ -162,10 +184,11 @@ struct TokenResponse {
     access_token: String,
     expires_in: u64,
     refresh_token: Option<String>,
+    scope: Option<String>,
 }
 
 async fn token_request(form: &[(&str, &str)]) -> Result<TokenResponse, String> {
-    let res = reqwest::Client::new()
+    let res = http()
         .post("https://accounts.spotify.com/api/token")
         .form(form)
         .send()
@@ -217,9 +240,10 @@ pub async fn connect(app: AppHandle, client_id: String) -> Result<Status, String
         refresh_token: tok.refresh_token.unwrap_or_default(),
         expires_at: now() + tok.expires_in.saturating_sub(60),
         user: None,
+        scope: tok.scope.unwrap_or_else(|| SCOPES.into()),
     };
     save(&app, &stored)?;
-    if let Ok(me) = get(&app, &format!("{API}/me")).await {
+    if let Ok(me) = get(&app, &format!("{}/me", api_base())).await {
         stored = load(&app);
         stored.user = me.get("display_name").and_then(Value::as_str).or_else(|| me.get("id").and_then(Value::as_str)).map(String::from);
         save(&app, &stored)?;
@@ -228,6 +252,9 @@ pub async fn connect(app: AppHandle, client_id: String) -> Result<Status, String
 }
 
 async fn access_token(app: &AppHandle) -> Result<String, String> {
+    // Refresh tokens are single-use: two refreshes at once would sign the person out.
+    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = REFRESH.lock().await;
     let mut s = load(app);
     if s.refresh_token.is_empty() {
         return Err("Not connected to Spotify. Connect in Settings › Spotify.".into());
@@ -245,9 +272,102 @@ async fn access_token(app: &AppHandle) -> Result<String, String> {
     Ok(s.access_token)
 }
 
+/// Album art, at a size that suits lists and the now-playing panel.
+fn image_of(track: &Value) -> Option<String> {
+    let l = track["album"]["images"].as_array()?;
+    l.iter().find(|i| i["width"].as_u64().is_some_and(|w| w <= 300)).or(l.first())?["url"].as_str().map(String::from)
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    /// HTTP status, or 0 when there was no answer.
+    pub status: u16,
+    pub message: String,
+    reason: String,
+    pub retry_after: Option<u64>,
+}
+
+impl ApiError {
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        Self { status, message: message.into(), reason: String::new(), retry_after: None }
+    }
+    /// The song itself can't be played (removed, or not available in this country).
+    pub fn about_song(&self) -> bool {
+        self.status == 400 || (self.status == 404 && !self.message.to_lowercase().contains("device")) || (self.status == 403 && self.message.contains("Restriction violated"))
+    }
+    pub fn explain(&self) -> String {
+        match self.status {
+            0 => self.message.clone(),
+            _ if self.reason == "PREMIUM_REQUIRED" || self.message.to_lowercase().contains("premium") => "Spotify says this needs a Premium account.".into(),
+            401 | 403 if self.message.to_lowercase().contains("scope") => "Llamp needs permission to play through Spotify. Reconnect in Settings › Spotify.".into(),
+            401 => "Spotify signed Llamp out. Reconnect in Settings › Spotify.".into(),
+            404 => "Spotify isn’t ready on this computer. Open the Spotify app, then press play again.".into(),
+            429 => "Spotify is limiting requests. Try again in a minute.".into(),
+            s => format!("Spotify error {s}: {}", self.message),
+        }
+    }
+}
+
+/// One Web API call for playback; empty answers (204) come back as null.
+pub async fn call(app: &AppHandle, method: &str, path: &str, body: Option<Value>) -> Result<Value, ApiError> {
+    let url = format!("{}{path}", api_base());
+    let mut again = true;
+    loop {
+        let token = access_token(app).await.map_err(|e| ApiError::new(0, e))?;
+        let req = http().request(method.parse().unwrap_or_default(), &url).bearer_auth(token).timeout(Duration::from_secs(8));
+        let req = match &body {
+            Some(b) => req.json(b),
+            None if method == "GET" => req,
+            None => req.header("Content-Length", "0"),
+        };
+        let res = req.send().await.map_err(|_| ApiError::new(0, "Can’t reach Spotify. Check your internet connection."))?;
+        let status = res.status();
+        if status.as_u16() == 401 && again {
+            // The access token may have been revoked early: refresh it once.
+            again = false;
+            let mut s = load(app);
+            s.expires_at = 0;
+            let _ = save(app, &s);
+            continue;
+        }
+        let retry_after = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+        let v: Value = res.text().await.ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        if status.is_success() {
+            return Ok(v);
+        }
+        return Err(ApiError {
+            status: status.as_u16(),
+            message: v["error"]["message"].as_str().unwrap_or_default().to_string(),
+            reason: v["error"]["reason"].as_str().unwrap_or_default().to_string(),
+            retry_after,
+        });
+    }
+}
+
+/// Looks a song up on Spotify. The caller decides which result, if any, is the same song.
+pub async fn search(app: AppHandle, title: String, artist: String) -> Result<Vec<SpotifyTrack>, String> {
+    let q = format!("{title} {artist}");
+    let q = percent_encoding::utf8_percent_encode(&q, percent_encoding::NON_ALPHANUMERIC);
+    let v = call(&app, "GET", &format!("/search?type=track&limit=10&q={q}"), None).await.map_err(|e| e.explain())?;
+    Ok(v["tracks"]["items"].as_array().into_iter().flatten().filter_map(track_from).collect())
+}
+
+fn track_from(t: &Value) -> Option<SpotifyTrack> {
+    let artists: Vec<&str> = t["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect();
+    Some(SpotifyTrack {
+        uri: t["uri"].as_str()?.to_string(),
+        title: t["name"].as_str().unwrap_or("Unknown").to_string(),
+        artist: (!artists.is_empty()).then(|| artists.join(", ")),
+        album: t["album"]["name"].as_str().map(String::from),
+        duration: t["duration_ms"].as_f64().map(|ms| ms / 1000.0),
+        track_no: t["track_number"].as_u64().map(|n| n as u32),
+        image: image_of(t),
+    })
+}
+
 async fn get(app: &AppHandle, url: &str) -> Result<Value, String> {
     let token = access_token(app).await?;
-    let res = reqwest::Client::new().get(url).bearer_auth(token).send().await.map_err(|e| e.to_string())?;
+    let res = http().get(url).bearer_auth(token).send().await.map_err(|e| e.to_string())?;
     let status = res.status();
     if status.as_u16() == 403 {
         return Err("Spotify refused access (403). Apps in development mode can only read playlists you own or collaborate on, and your account must be added under User Management in the Spotify dashboard.".into());
@@ -263,7 +383,7 @@ async fn get(app: &AppHandle, url: &str) -> Result<Value, String> {
 
 pub async fn playlists(app: AppHandle) -> Result<Vec<PlaylistInfo>, String> {
     let mut out = Vec::new();
-    let mut url = Some(format!("{API}/me/playlists?limit=50"));
+    let mut url = Some(format!("{}/me/playlists?limit=50", api_base()));
     while let Some(u) = url {
         let page = get(&app, &u).await?;
         for p in page["items"].as_array().into_iter().flatten() {
@@ -287,7 +407,7 @@ pub async fn playlists(app: AppHandle) -> Result<Vec<PlaylistInfo>, String> {
 
 pub async fn playlist_tracks(app: AppHandle, id: String) -> Result<Vec<SpotifyTrack>, String> {
     let mut out = Vec::new();
-    let mut url = Some(format!("{API}/playlists/{id}/items?limit=100"));
+    let mut url = Some(format!("{}/playlists/{id}/items?limit=100", api_base()));
     while let Some(u) = url {
         let page = get(&app, &u).await?;
         for it in page["items"].as_array().into_iter().flatten() {
@@ -295,15 +415,7 @@ pub async fn playlist_tracks(app: AppHandle, id: String) -> Result<Vec<SpotifyTr
             if !t.is_object() || t["type"].as_str().is_some_and(|ty| ty != "track") {
                 continue; // podcast episodes and removed tracks
             }
-            let artists: Vec<&str> = t["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect();
-            out.push(SpotifyTrack {
-                uri: t["uri"].as_str().unwrap_or_default().to_string(),
-                title: t["name"].as_str().unwrap_or("Unknown").to_string(),
-                artist: (!artists.is_empty()).then(|| artists.join(", ")),
-                album: t["album"]["name"].as_str().map(String::from),
-                duration: t["duration_ms"].as_f64().map(|ms| ms / 1000.0),
-                track_no: t["track_number"].as_u64().map(|n| n as u32),
-            });
+            out.extend(track_from(t));
         }
         url = page["next"].as_str().map(String::from);
     }

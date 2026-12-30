@@ -3,6 +3,7 @@ pub mod library;
 mod media;
 mod playlists;
 mod spotify;
+mod spotify_player;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -17,6 +18,7 @@ use audio::engine::{Engine, Event, PlayState, Status};
 use audio::eq::EqParams;
 use library::TrackMeta;
 use media::Media;
+use spotify_player::{Remote, Song};
 
 #[derive(Clone, Serialize)]
 struct Frame {
@@ -26,29 +28,39 @@ struct Frame {
     wave: Vec<f32>,
 }
 
+// Playback commands go to whichever side has the current song: the local
+// engine, or the Spotify app for songs that aren't on this computer.
 #[tauri::command]
-fn player_load(engine: State<Engine>, path: String, autoplay: bool) {
-    engine.load(PathBuf::from(path), autoplay);
+async fn player_load(app: AppHandle, path: String, autoplay: bool) -> Result<(), String> {
+    spotify_player::load_local(&app, PathBuf::from(path), autoplay).await;
+    Ok(())
 }
 #[tauri::command]
-fn player_play(engine: State<Engine>) {
-    engine.play();
+fn player_load_spotify(engine: State<Engine>, remote: State<Remote>, uri: String, title: String, duration: Option<f64>, autoplay: bool) {
+    engine.stop();
+    remote.load(Song { uri, title, duration }, autoplay);
 }
 #[tauri::command]
-fn player_pause(engine: State<Engine>) {
-    engine.pause();
+fn player_play(engine: State<Engine>, remote: State<Remote>) {
+    if remote.active() { remote.play() } else { engine.play() }
 }
 #[tauri::command]
-fn player_stop(engine: State<Engine>) {
+fn player_pause(engine: State<Engine>, remote: State<Remote>) {
+    if remote.active() { remote.pause() } else { engine.pause() }
+}
+#[tauri::command]
+fn player_stop(engine: State<Engine>, remote: State<Remote>) {
+    remote.stop();
     engine.stop();
 }
 #[tauri::command]
-fn player_seek(engine: State<Engine>, seconds: f64) {
-    engine.seek(seconds);
+fn player_seek(engine: State<Engine>, remote: State<Remote>, seconds: f64) {
+    if remote.active() { remote.seek(seconds) } else { engine.seek(seconds) }
 }
 #[tauri::command]
-fn player_set_volume(engine: State<Engine>, volume: f32) {
+fn player_set_volume(engine: State<Engine>, remote: State<Remote>, volume: f32) {
     engine.set_volume(volume);
+    remote.set_volume(volume);
 }
 #[tauri::command]
 fn player_set_eq(engine: State<Engine>, eq: EqParams) {
@@ -99,13 +111,17 @@ async fn spotify_playlist_tracks(app: AppHandle, id: String) -> Result<Vec<spoti
     spotify::playlist_tracks(app, id).await
 }
 #[tauri::command]
+async fn spotify_search(app: AppHandle, title: String, artist: String) -> Result<Vec<spotify::SpotifyTrack>, String> {
+    spotify::search(app, title, artist).await
+}
+#[tauri::command]
 fn spotify_open(app: AppHandle, uri: String) -> Result<(), String> {
     spotify::open_uri(&app, &uri)
 }
 
 #[tauri::command]
-fn player_status(engine: State<Engine>) -> Status {
-    engine.status()
+fn player_status(engine: State<Engine>, remote: State<Remote>) -> Status {
+    remote.status(engine.status())
 }
 
 /// Files or folders passed on the command line ("Open with Llamp").
@@ -203,7 +219,8 @@ fn spawn_frame_emitter(app: AppHandle) {
                 thread::sleep(Duration::from_millis(16));
                 let engine = app.state::<Engine>();
                 let shared = engine.shared();
-                let status = shared.status();
+                let remote = app.state::<Remote>();
+                let status = remote.status(shared.status());
                 app.state::<Media>().update(status.state, status.position);
                 let playing = status.state == PlayState::Playing;
                 // When not playing, send a few decaying frames and then slow down.
@@ -215,7 +232,8 @@ fn spawn_frame_emitter(app: AppHandle) {
                 } else {
                     idle_frames = 0;
                 }
-                let (spectrum, wave) = if playing {
+                // Spotify plays its own audio, so there is nothing to analyse for those songs.
+                let (spectrum, wave) = if playing && !remote.active() {
                     samples.clear();
                     samples.extend(shared.scope.lock().iter().copied());
                     let rate = shared.device_rate.load(Ordering::Relaxed) as f32;
@@ -263,11 +281,13 @@ pub fn run() {
             });
             app.manage(engine);
             app.manage(Media::new(app.handle()));
+            app.manage(Remote::new(app.handle()));
             spawn_frame_emitter(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             player_load,
+            player_load_spotify,
             player_play,
             player_pause,
             player_stop,
@@ -295,9 +315,16 @@ pub fn run() {
             spotify_playlists,
             spotify_playlist_tracks,
             spotify_open,
+            spotify_search,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, ev| {
+            // Closing Llamp stops the music, wherever it was playing.
+            if let tauri::RunEvent::Exit = ev {
+                tauri::async_runtime::block_on(app.state::<Remote>().release());
+            }
+        });
 }
 
 #[doc(hidden)]

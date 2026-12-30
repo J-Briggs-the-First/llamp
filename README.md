@@ -30,7 +30,10 @@ macOS, Android and iOS later from the same codebase.
   Sample rate, Format and File
 - Settings (gear, top left or Ctrl+,): accent colour, layout, seek step, resume, history, reset
 - Playlist files: import M3U, M3U8, PLS and XSPF (button, drag and drop or `llamp list.m3u8`); export as M3U8
-- Spotify playlist import (Settings › Spotify): sign in with your own Spotify app's Client ID (PKCE, no secret). Imported playlists appear under Your Spotify playlists; tracks are matched to local files, the rest are greyed out and open in Spotify
+- Spotify playlist import (Settings › Spotify): sign in with your own Spotify app's Client ID (PKCE, no secret). Imported playlists appear under Your Spotify playlists; tracks are matched to local files
+- Missing songs play through the Spotify app (Spotify Premium, app installed on this computer): Llamp starts, pauses, seeks and
+  skips them over the Web API, so a mixed playlist runs straight through. Songs missing from local playlists are looked up by
+  artist, title and length. Spotify plays its own sound, so the equalizer and visualizer don't apply. Turn it off in Settings › Spotify
 - Custom title bar with settings; collapse buttons inside each sidebar (Ctrl+B left, Ctrl+Shift+B right); play / pause always in the centre
 - MPRIS: media keys, desktop media widgets and controllers such as Empress
 - Open with: `llamp song.mp3 ~/Music/Album` adds and plays them
@@ -61,6 +64,10 @@ pnpm install
 pnpm tauri dev                            # run with hot reload
 pnpm tauri build --bundles deb,appimage   # installers in src-tauri/target/release/bundle/
 cd src-tauri && cargo test                # engine tests
+
+# Mixed playlists against a simulated Spotify (straight, controls or problems)
+pnpm tauri build --debug --no-bundle
+xvfb-run -a dbus-run-session -- node tests/spotify/mixed.mjs straight
 ```
 
 ## Layout
@@ -70,6 +77,8 @@ src-tauri/src/audio/engine.rs    decoder thread, output callback, play/pause/see
 src-tauri/src/audio/eq.rs        10-band biquad equalizer + preamp
 src-tauri/src/audio/analyzer.rs  FFT spectrum (64 log bands) and waveform for visualizers
 src-tauri/src/audio/resample.rs  streaming resampler to the sound card's rate
+src-tauri/src/spotify.rs         Spotify sign-in, playlist import, Web API calls
+src-tauri/src/spotify_player.rs  plays missing songs in the Spotify app and keeps in step with it
 src-tauri/src/library.rs         folder scanning, tags, cover art
 src-tauri/src/lib.rs             Tauri commands and the 60 fps frame event
 src/main.ts                      UI state, playlists, queue, EQ panel, shortcuts

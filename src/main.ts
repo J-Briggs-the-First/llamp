@@ -31,6 +31,8 @@ interface Settings {
   showRight: boolean;
   miniMeter: boolean;
   footer: boolean;
+  /** Play songs that aren't on this computer through the Spotify app. */
+  spotifyFill: boolean;
   /** Artwork for songs that have none. */
   cover: DefaultCover;
 }
@@ -102,7 +104,7 @@ function defaults(): Persisted {
     timeRemaining: false,
     uiVersion: 2,
     leftCollapsed: false,
-    settings: { accent: "orange", seekStep: 5, resume: true, showRight: true, miniMeter: true, footer: true, cover: "navy" },
+    settings: { accent: "orange", seekStep: 5, resume: true, showRight: true, miniMeter: true, footer: true, spotifyFill: true, cover: "navy" },
   };
 }
 
@@ -190,14 +192,16 @@ function setRangeFill(el: HTMLInputElement) {
 }
 
 /** Sets an <img> to a track's artwork, falling back to a generated cover. */
+/** Local art from the file; Spotify songs use the album art address that came with them. */
+const coverSrc = (t: Track, fb: string) => (isRemote(t) || (t.missing && t.image) ? (t.image ?? fb) : library.coverUrl(t.path));
 function setCover(img: HTMLImageElement, t: Track | undefined, fallback?: string) {
   const fb = fallback ?? (t ? trackFallback(t) : "");
   img.dataset.fb = fb;
-  const src = t && !isRemote(t) ? library.coverUrl(t.path) : fb;
+  const src = t ? coverSrc(t, fb) : fb;
   if (img.getAttribute("src") !== src) img.src = src;
 }
 const coverImg = (t: Track, fb = trackFallback(t), cls = "") =>
-  `<img class="${cls}" loading="lazy" decoding="async" src="${isRemote(t) ? fb : library.coverUrl(t.path)}" data-fb="${fb}" alt="">`;
+  `<img class="${cls}" loading="lazy" decoding="async" src="${esc(coverSrc(t, fb))}" data-fb="${fb}" alt="">`;
 // Any cover that fails to load swaps to its generated stand-in.
 document.addEventListener(
   "error",
@@ -369,23 +373,72 @@ function unavailable(t?: Track) {
   return !!t && (!!t.missing || isRemote(t));
 }
 
-async function playIndex(index: number, autoplay = true) {
+/** Songs with no local file can still play when Spotify is connected with playback permission. */
+const spotifyReady = () => !!spStatus?.canPlay && st.settings.spotifyFill;
+const playable = (t?: Track) => !!t && (!unavailable(t) || spotifyReady());
+const spotifyUriOf = (t: Track) => t.spotifyUri ?? (isRemote(t) ? t.path : undefined);
+
+/** Finds a missing song on Spotify: same artist and title, and about the same length. */
+async function findOnSpotify(t: Track): Promise<string | undefined> {
+  const g = t.artist ? t : guessFromName(t.path);
+  if (!g.artist || !g.title) return;
+  const want = matchKey(g.artist, g.title);
+  const hits = (await spotify.search(g.title, g.artist)).filter(
+    (h) => matchKey(h.artist, h.title) === want && (!t.duration || !h.duration || Math.abs(t.duration - h.duration) <= 10)
+  );
+  const album = normText(t.album);
+  const hit = hits.find((h) => album && normText(h.album) === album) ?? hits[0];
+  if (!hit) return;
+  // Remember it on every copy of this entry, so it is only looked up once.
+  for (const list of [st.library, st.queue, st.history, ...st.playlists.map((p) => p.tracks)])
+    for (const x of list) if (x.missing && x.path === t.path) (x.spotifyUri = hit.uri), (x.image = hit.image);
+  t.spotifyUri = hit.uri;
+  t.image = hit.image;
+  save();
+  return hit.uri;
+}
+
+let playSeq = 0;
+let spDevice = "";
+
+/** `skipOn`: moving through the queue by itself, so step over a song that can't be found. */
+async function playIndex(index: number, autoplay = true, skipOn = false) {
   const t = st.queue[index];
   if (!t) return;
-  if (t.missing && !isRemote(t)) {
-    toast(`“${t.title}” isn’t on this computer. Right-click it to locate the file.`);
-    return;
-  }
-  if (isRemote(t)) {
-    // No local file: hand the track to the Spotify app.
-    spotify.open(t.path).catch((e) => toast(String(e)));
-    toast(`“${t.title}” isn’t on this computer, so it opened in Spotify.`);
-    return;
+  const seq = ++playSeq;
+  let uri: string | undefined;
+  if (unavailable(t)) {
+    uri = spotifyUriOf(t);
+    if (!spotifyReady()) {
+      if (!uri) return toast(`“${t.title}” isn’t on this computer. Right-click it to locate the file.`);
+      // No permission to control playback: hand the song to the Spotify app.
+      spotify.open(uri).catch((e) => toast(String(e)));
+      return toast(
+        spStatus?.connected && !spStatus.canPlay
+          ? "Opened in Spotify. To play it from Llamp, reconnect in Settings › Spotify."
+          : `“${t.title}” isn’t on this computer, so it opened in Spotify.`
+      );
+    }
+    if (!uri) {
+      let failed = "";
+      uri = await findOnSpotify(t).catch((e) => ((failed = String(e)), undefined));
+      if (seq !== playSeq) return; // another song was chosen meanwhile
+      if (!uri) {
+        toast(failed || `“${t.title}” isn’t on this computer or on Spotify.`);
+        if (skipOn && !failed && ++errorStreak < Math.min(5, st.queue.length)) {
+          st.queueIndex = index;
+          return next(true);
+        }
+        return;
+      }
+    }
   }
   st.queueIndex = index;
   position = 0;
   duration = t.duration ?? 0;
-  await player.load(t.path, autoplay);
+  if (uri) await player.loadSpotify(uri, t.title, t.duration ?? null, autoplay);
+  else await player.load(t.path, autoplay);
+  if (seq !== playSeq) return;
   media.setTrack(t).catch(() => {});
   st.history = [t, ...st.history.filter((h) => h.path !== t.path)].slice(0, 50);
   save();
@@ -403,15 +456,15 @@ function nextIndex(auto: boolean): number {
     let i;
     let guard = 0;
     do i = Math.floor(Math.random() * n);
-    while ((i === st.queueIndex || unavailable(st.queue[i])) && ++guard < 200);
+    while ((i === st.queueIndex || !playable(st.queue[i])) && ++guard < 200);
     return i;
   }
-  // Step over Spotify-only entries when moving through the queue.
+  // Step over songs that can't play when moving through the queue.
   for (let k = 1; k <= n; k++) {
     const i = st.queueIndex + k;
     if (i >= n && st.repeat !== "all" && auto) return -1;
     const j = i % n;
-    if (!unavailable(st.queue[j])) return j;
+    if (playable(st.queue[j])) return j;
   }
   return -1;
 }
@@ -423,7 +476,7 @@ async function next(auto = false) {
     return;
   }
   if (st.shuffle) shuffleBack.push(st.queueIndex);
-  await playIndex(i);
+  await playIndex(i, true, true);
 }
 
 async function prev() {
@@ -431,7 +484,10 @@ async function prev() {
   if (st.shuffle && shuffleBack.length) return playIndex(shuffleBack.pop()!);
   const n = st.queue.length;
   if (!n) return;
-  await playIndex((st.queueIndex - 1 + n) % n);
+  for (let k = 1; k <= n; k++) {
+    const i = (((st.queueIndex - k) % n) + n) % n;
+    if (playable(st.queue[i])) return playIndex(i);
+  }
 }
 
 async function playPause() {
@@ -926,7 +982,7 @@ let painted = "";
 
 function rowHtml({ t, i }: { t: Track; i: number }, k: number, cols: ColKey[], cur: Track | undefined, isCurView: boolean, draggable: boolean) {
   const playing = cur && t.path === cur.path && (isCurView || st.view === "all");
-  const cls = ["row", playing ? "playing" : "", selected.has(i) ? "sel" : "", isRemote(t) ? "remote" : "", unavailable(t) ? "missing" : ""].join(" ");
+  const cls = ["row", playing ? "playing" : "", selected.has(i) ? "sel" : "", isRemote(t) ? "remote" : "", unavailable(t) ? (spotifyReady() && spotifyUriOf(t) ? "via-spotify" : "missing") : ""].join(" ");
   const cells = cols
     .map((c) => {
       if (c === "n") return `<span class="n">${playing ? icons.speaker : k + 1}</span>`;
@@ -983,7 +1039,7 @@ async function renderNowPlaying() {
   const t = current();
   $("np-title").textContent = t?.title ?? "Nothing playing";
   $("np-artist").textContent = t ? [t.artist, fmt(t.duration)].filter(Boolean).join(" · ") : "Drop music here to start";
-  const tech = [t?.bitrate ? `${t.bitrate} kbps` : "", t?.sampleRate ? `${Math.round(t.sampleRate / 100) / 10} kHz` : ""].filter(Boolean).join("  ");
+  const tech = t && unavailable(t) ? `Playing in Spotify${spDevice ? ` · ${spDevice}` : ""}` : [t?.bitrate ? `${t.bitrate} kbps` : "", t?.sampleRate ? `${Math.round(t.sampleRate / 100) / 10} kHz` : ""].filter(Boolean).join("  ");
   $("np-tech").textContent = tech;
   $("np-big-title").textContent = t?.title ?? "—";
   $("np-big-artist").textContent = [t?.artist, t?.album].filter(Boolean).join(" · ");
@@ -1290,6 +1346,10 @@ function renderSettings() {
     const redirect = sp?.redirectUri ?? "http://127.0.0.1:8898/callback";
     html =
       `<div class="set-block"><div class="sp-status ${sp?.connected ? "on" : ""}"><i></i><span>${sp?.connected ? `Connected${sp.user ? ` as <b>${esc(sp.user)}</b>` : ""}` : "Not connected"}</span></div></div>` +
+      (sp?.connected && !sp.canPlay
+        ? `<div class="set-block"><p class="set-help" style="padding:0">To play missing songs through Spotify, Llamp needs one more permission. Reconnect once to allow it.</p><div class="inline"><button class="btn primary" data-action="spConnect" ${spBusy ? "disabled" : ""}>${spBusy ? "Waiting for browser…" : "Reconnect to Spotify"}</button></div></div>`
+        : "") +
+      toggleRow("spotifyFill", "Play missing songs through Spotify", "Songs that aren’t on this computer play in your Spotify app, controlled from Llamp. Needs Spotify Premium.", c.spotifyFill) +
       `<div class="set-block"><label for="sp-client">Client ID</label><input class="field" id="sp-client" spellcheck="false" autocomplete="off" placeholder="32-character Client ID from your Spotify app" value="${esc(sp?.clientId ?? "")}">` +
       `<div class="inline">${sp?.connected
         ? `<button class="btn primary" data-action="spImport">Import playlists…</button><button class="btn danger" data-action="spDisconnect">Disconnect</button>`
@@ -1300,7 +1360,7 @@ function renderSettings() {
         <li>In <b>User Management</b>, add the email of the Spotify account you will sign in with.</li>
         <li>Copy the app’s <b>Client ID</b> into the box above and press <b>Connect</b>. No client secret is needed.</li>
       </ol></div>` +
-      `<div class="set-block"><label>How imported playlists work</label><p class="set-help" style="padding:0">Each track is matched to a file in your library by artist and title. Matches play in Llamp; the rest show a Spotify badge and open in the Spotify app. Spotify only lets development apps read playlists you own or collaborate on. Re-importing a playlist updates it.</p></div>`;
+      `<div class="set-block"><label>How imported playlists work</label><p class="set-help" style="padding:0">Each track is matched to a file in your library by artist and title. Matches play in Llamp; the rest show a Spotify badge and play through your Spotify app, with Llamp’s play, pause, skip, seek and volume controls. The equalizer and visualizer only work on local songs, because Spotify plays its own sound. Spotify only lets development apps read playlists you own or collaborate on. Re-importing a playlist updates it.</p></div>`;
   } else if (settingsPage === "keys") {
     const keys: [string, string][] = [
       ["Z", "Previous"], ["X", "Play / restart"], ["C or Space", "Pause / resume"], ["V", "Stop"], ["B", "Next"],
@@ -1452,7 +1512,9 @@ async function exportPlaylist() {
 }
 
 async function refreshSpotify() {
+  const before = spotifyReady();
   spStatus = await spotify.status().catch(() => null);
+  if (before !== spotifyReady()) renderRows();
   if (!$("settings").hidden && settingsPage === "spotify") renderSettings();
 }
 
@@ -1464,6 +1526,7 @@ async function spotifyConnect() {
   try {
     spStatus = await spotify.connect(id);
     toast(`Connected to Spotify${spStatus.user ? ` as ${spStatus.user}` : ""}`);
+    renderRows();
   } catch (e) {
     toast(String(e));
   } finally {
@@ -1535,7 +1598,7 @@ async function importSpotifySelected() {
         const hit = local.get(matchKey(it.artist, it.title));
         total++;
         if (hit) return matched++, { ...hit, spotifyUri: it.uri };
-        return { path: it.uri, title: it.title, artist: it.artist, album: it.album, duration: it.duration, trackNo: it.trackNo, source: "spotify", missing: true, spotifyUri: it.uri };
+        return { path: it.uri, title: it.title, artist: it.artist, album: it.album, duration: it.duration, trackNo: it.trackNo, source: "spotify", missing: true, spotifyUri: it.uri, image: it.image };
       });
       const existing = st.playlists.find((x) => x.spotifyId === p.id);
       if (existing) {
@@ -1813,7 +1876,7 @@ function wire() {
     const pl = viewPlaylist();
     const uri = t?.spotifyUri ?? (isRemote(t) ? t?.path : undefined);
     const items: string[] = [];
-    if (!unavailable(t)) items.push('<button data-c="play">Play</button>');
+    if (playable(t)) items.push('<button data-c="play">Play</button>');
     if (unavailable(t)) items.push('<button data-c="locate">Locate local file…</button>', '<button data-c="find">Find missing songs in a folder…</button>');
     if (uri) items.push('<button data-c="spotify">Open in Spotify</button>');
     if (pl || st.view === "history") items.push("<hr>", `<button data-c="remove">Remove from ${pl ? "playlist" : "history"}</button>`);
@@ -2137,7 +2200,7 @@ async function main() {
   wireSettings();
   wireTitlebar();
   wireImports();
-  refreshSpotify();
+  await refreshSpotify();
   applySettings();
   setupEq();
   applyVolume();
@@ -2145,6 +2208,14 @@ async function main() {
   await library.onProgress(importUpdate);
   await player.onFrame(onFrame);
   await player.onEnded(() => next(true));
+  await player.onNotice((msg) => toast(msg));
+  await player.onSpotify(({ uri, image, device }) => {
+    const t = current();
+    if (!t || spotifyUriOf(t) !== uri) return;
+    spDevice = device ?? "";
+    if (image && !t.image) (t.image = image), save(), renderSide();
+    renderNowPlaying();
+  });
   await player.onError((msg) => {
     toast(msg);
     errorStreak++;
@@ -2174,7 +2245,10 @@ async function main() {
   }
   // Restore the last track without auto-playing.
   if (current() && st.settings.resume) {
-    await player.load(current()!.path, false);
+    const t = current()!;
+    const uri = unavailable(t) ? spotifyUriOf(t) : undefined;
+    if (!uri) await player.load(t.path, false);
+    else if (spotifyReady()) await player.loadSpotify(uri, t.title, t.duration ?? null, false);
     media.setTrack(current()!).catch(() => {});
     renderNowPlaying();
   }

@@ -20,6 +20,8 @@ export interface Track {
   missing?: boolean;
   /** The Spotify track this entry came from, kept after it is matched to a local file. */
   spotifyUri?: string;
+  /** Album art address on Spotify, for songs with no local file. */
+  image?: string | null;
 }
 
 export interface Frame {
@@ -39,6 +41,8 @@ export interface EqSettings {
 
 export const player = {
   load: (path: string, autoplay = true) => invoke<void>("player_load", { path, autoplay }),
+  /** Plays a song through the Spotify app; the other controls then apply to it. */
+  loadSpotify: (uri: string, title: string, duration: number | null, autoplay = true) => invoke<void>("player_load_spotify", { uri, title, duration, autoplay }),
   play: () => invoke<void>("player_play"),
   pause: () => invoke<void>("player_pause"),
   stop: () => invoke<void>("player_stop"),
@@ -47,6 +51,10 @@ export const player = {
   setEq: (eq: EqSettings) => invoke<void>("player_set_eq", { eq }),
   onFrame: (cb: (f: Frame) => void): Promise<UnlistenFn> => listen<Frame>("player://frame", (e) => cb(e.payload)),
   onEnded: (cb: () => void): Promise<UnlistenFn> => listen("player://ended", () => cb()),
+  /** Something the person should know that isn't a failed song. */
+  onNotice: (cb: (msg: string) => void): Promise<UnlistenFn> => listen<string>("player://notice", (e) => cb(e.payload)),
+  onSpotify: (cb: (d: { uri: string; image: string | null; device: string | null }) => void): Promise<UnlistenFn> =>
+    listen<{ uri: string; image: string | null; device: string | null }>("player://spotify", (e) => cb(e.payload)),
   onError: (cb: (msg: string) => void): Promise<UnlistenFn> => listen<string>("player://error", (e) => cb(e.payload)),
 };
 
@@ -103,6 +111,8 @@ export const PLAYLIST_EXTS = ["m3u", "m3u8", "pls", "xspf"];
 
 export interface SpotifyStatus {
   connected: boolean;
+  /** Signed in with permission to control playback (older sign-ins lack it). */
+  canPlay: boolean;
   user: string | null;
   clientId: string;
   redirectUri: string;
@@ -121,6 +131,7 @@ export interface SpotifyTrack {
   album: string | null;
   duration: number | null;
   trackNo: number | null;
+  image: string | null;
 }
 
 export const spotify = {
@@ -129,6 +140,7 @@ export const spotify = {
   disconnect: () => invoke<void>("spotify_disconnect"),
   playlists: () => invoke<SpotifyPlaylist[]>("spotify_playlists"),
   tracks: (id: string) => invoke<SpotifyTrack[]>("spotify_playlist_tracks", { id }),
+  search: (title: string, artist: string) => invoke<SpotifyTrack[]>("spotify_search", { title, artist }),
   open: (uri: string) => invoke<void>("spotify_open", { uri }),
 };
 
