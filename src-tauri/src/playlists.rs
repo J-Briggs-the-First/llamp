@@ -94,6 +94,8 @@ fn windows_file_url(rest: &str) -> String {
 #[cfg(windows)]
 fn tidy(p: PathBuf) -> PathBuf {
     use std::path::Component;
+    // Components keep a "//nas/music" prefix as written, so turn the slashes first.
+    let p = PathBuf::from(p.to_string_lossy().replace('/', "\\"));
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
