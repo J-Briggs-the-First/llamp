@@ -51,6 +51,10 @@ fn player_set_volume(engine: State<Engine>, volume: f32) {
     engine.set_volume(volume);
 }
 #[tauri::command]
+fn player_set_balance(engine: State<Engine>, balance: f32) {
+    engine.set_balance(balance);
+}
+#[tauri::command]
 fn player_set_eq(engine: State<Engine>, eq: EqParams) {
     engine.set_eq(eq);
 }
@@ -273,6 +277,7 @@ pub fn run() {
             player_stop,
             player_seek,
             player_set_volume,
+            player_set_balance,
             player_set_eq,
             player_status,
             library_scan,

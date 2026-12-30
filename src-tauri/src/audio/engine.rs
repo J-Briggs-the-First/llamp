@@ -45,6 +45,8 @@ pub struct Status {
     pub position: f64,
     pub duration: Option<f64>,
     pub path: Option<String>,
+    /// Channels in the source file (1 = mono), when known.
+    pub channels: Option<usize>,
 }
 
 pub enum Event {
@@ -58,6 +60,8 @@ pub struct Shared {
     eq: Mutex<EqParams>,
     eq_ver: AtomicU64,
     volume: AtomicU32,
+    /// -1 (left) ..= 1 (right).
+    balance: AtomicU32,
     paused: AtomicBool,
     played_frames: AtomicU64,
     pub device_rate: AtomicU32,
@@ -71,6 +75,7 @@ struct Info {
     base_offset: f64,
     duration: Option<f64>,
     path: Option<String>,
+    channels: Option<usize>,
 }
 
 enum Cmd {
@@ -95,12 +100,13 @@ impl Engine {
             eq: Mutex::new(EqParams::default()),
             eq_ver: AtomicU64::new(1),
             volume: AtomicU32::new(0.8f32.to_bits()),
+            balance: AtomicU32::new(0f32.to_bits()),
             paused: AtomicBool::new(true),
             played_frames: AtomicU64::new(0),
             device_rate: AtomicU32::new(48000),
             scope: Mutex::new(VecDeque::from(vec![0.0; SCOPE_LEN])),
             eof: AtomicBool::new(false),
-            info: Mutex::new(Info { state: PlayState::Stopped, base_offset: 0.0, duration: None, path: None }),
+            info: Mutex::new(Info { state: PlayState::Stopped, base_offset: 0.0, duration: None, path: None, channels: None }),
         });
 
         let (rate_tx, rate_rx) = crossbeam_channel::bounded(1);
@@ -144,6 +150,11 @@ impl Engine {
     pub fn set_volume(&self, v: f32) {
         self.shared.volume.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
+    /// Stereo balance: -1 is left only, 0 centre, 1 right only.
+    pub fn set_balance(&self, b: f32) {
+        let b = if b.is_finite() { b.clamp(-1.0, 1.0) } else { 0.0 };
+        self.shared.balance.store(b.to_bits(), Ordering::Relaxed);
+    }
     pub fn set_eq(&self, p: EqParams) {
         *self.shared.eq.lock() = p;
         self.shared.eq_ver.fetch_add(1, Ordering::Release);
@@ -162,7 +173,7 @@ impl Shared {
         if let Some(d) = info.duration {
             position = position.min(d);
         }
-        Status { state: info.state, position, duration: info.duration, path: info.path.clone() }
+        Status { state: info.state, position, duration: info.duration, path: info.path.clone(), channels: info.channels }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -178,6 +189,11 @@ impl Shared {
 // ---------------------------------------------------------------------------
 // Output side
 // ---------------------------------------------------------------------------
+
+/// Turning the balance to one side fades the other; the near side keeps its level.
+fn balance_gains(b: f32) -> (f32, f32) {
+    (1.0 - b.max(0.0), 1.0 + b.min(0.0))
+}
 
 /// Fills `out` (interleaved stereo) from the shared buffer, applying EQ and volume.
 fn render(shared: &Shared, eq: &mut Equalizer, eq_ver: &mut u64, out: &mut [f32]) {
@@ -209,8 +225,10 @@ fn render(shared: &Shared, eq: &mut Equalizer, eq_ver: &mut u64, out: &mut [f32]
     eq.process(&mut out[..filled]);
     let vol = f32::from_bits(shared.volume.load(Ordering::Relaxed));
     let gain = vol * vol; // perceptual taper
-    for s in out[..filled].iter_mut() {
-        *s = (*s * gain).clamp(-1.0, 1.0);
+    let (left, right) = balance_gains(f32::from_bits(shared.balance.load(Ordering::Relaxed)));
+    for f in out[..filled].chunks_exact_mut(2) {
+        f[0] = (f[0] * gain * left).clamp(-1.0, 1.0);
+        f[1] = (f[1] * gain * right).clamp(-1.0, 1.0);
     }
     if let Some(mut scope) = shared.scope.try_lock() {
         for f in out[..filled].chunks_exact(2) {
@@ -312,7 +330,7 @@ struct Track {
     out: Vec<f32>,
 }
 
-fn open_track(path: &Path) -> anyhow::Result<(Track, Option<f64>)> {
+fn open_track(path: &Path) -> anyhow::Result<(Track, Option<f64>, Option<usize>)> {
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -341,6 +359,7 @@ fn open_track(path: &Path) -> anyhow::Result<(Track, Option<f64>)> {
     Ok((
         Track { format, decoder, track_id, resampler: None, scratch: Vec::new(), out: Vec::new() },
         duration,
+        params.channels.map(|c| c.count()),
     ))
 }
 
@@ -438,12 +457,13 @@ fn run_decoder(shared: Arc<Shared>, rx: Receiver<Cmd>, on_event: impl Fn(Event))
                     shared.clear_buffer();
                     shared.eof.store(false, Ordering::Relaxed);
                     match open_track(&path) {
-                        Ok((t, duration)) => {
+                        Ok((t, duration, channels)) => {
                             track = Some(t);
                             ended_sent = false;
                             let mut info = shared.info.lock();
                             info.base_offset = 0.0;
                             info.duration = duration;
+                            info.channels = channels;
                             info.path = Some(path.to_string_lossy().into_owned());
                             info.state = if autoplay { PlayState::Playing } else { PlayState::Paused };
                             shared.paused.store(!autoplay, Ordering::Relaxed);
@@ -454,6 +474,7 @@ fn run_decoder(shared: Arc<Shared>, rx: Receiver<Cmd>, on_event: impl Fn(Event))
                             info.state = PlayState::Stopped;
                             info.path = Some(path.to_string_lossy().into_owned());
                             info.duration = None;
+                            info.channels = None;
                             drop(info);
                             on_event(Event::Error(format!("Could not open {}: {e}", path.display())));
                         }
@@ -524,5 +545,18 @@ fn run_decoder(shared: Arc<Shared>, rx: Receiver<Cmd>, on_event: impl Fn(Event))
             shared.info.lock().state = PlayState::Stopped;
             on_event(Event::Ended);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::balance_gains;
+
+    #[test]
+    fn balance_fades_only_the_far_side() {
+        assert_eq!(balance_gains(0.0), (1.0, 1.0));
+        assert_eq!(balance_gains(-1.0), (1.0, 0.0));
+        assert_eq!(balance_gains(1.0), (0.0, 1.0));
+        assert_eq!(balance_gains(0.25), (0.75, 1.0));
     }
 }

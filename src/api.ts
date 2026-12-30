@@ -27,6 +27,8 @@ export interface Frame {
   position: number;
   duration: number | null;
   path: string | null;
+  /** Channels in the source file (1 = mono), when known. */
+  channels?: number | null;
   spectrum: number[];
   wave: number[];
 }
@@ -44,6 +46,8 @@ export const player = {
   stop: () => invoke<void>("player_stop"),
   seek: (seconds: number) => invoke<void>("player_seek", { seconds }),
   setVolume: (volume: number) => invoke<void>("player_set_volume", { volume }),
+  /** -1 is left only, 0 centre, 1 right only. */
+  setBalance: (balance: number) => invoke<void>("player_set_balance", { balance }),
   setEq: (eq: EqSettings) => invoke<void>("player_set_eq", { eq }),
   onFrame: (cb: (f: Frame) => void): Promise<UnlistenFn> => listen<Frame>("player://frame", (e) => cb(e.payload)),
   onEnded: (cb: () => void): Promise<UnlistenFn> => listen("player://ended", () => cb()),

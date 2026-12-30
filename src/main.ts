@@ -7,6 +7,7 @@ import { icons } from "./icons";
 import { BAND_LABELS, BUILTIN_PRESETS, QUICK_SHAPES } from "./presets";
 import { Visualizer, VIZ_MODES, type VizMode } from "./visualizer";
 import { relocate } from "./relocate";
+import { ClassicSkin, classicDefaults, type ClassicConfig, type Command, type MenuItems } from "./classic/skin";
 import { genericCover, trackFallback, setDefaultCover, type DefaultCover } from "./covers";
 
 // ---------------------------------------------------------------------------
@@ -23,8 +24,11 @@ interface Playlist {
 
 type ViewKey = "all" | "history" | "albums" | "artists" | `pl:${string}` | `album:${string}` | `artist:${string}`;
 type Accent = "orange" | "gold" | "teal" | "violet";
+/** "classic" is the Throwback skin (src/classic). */
+type Skin = "modern" | "classic";
 
 interface Settings {
+  skin: Skin;
   accent: Accent;
   seekStep: number;
   resume: boolean;
@@ -70,6 +74,7 @@ interface Persisted {
   uiVersion?: number;
   settings: Settings;
   leftCollapsed: boolean;
+  classic: ClassicConfig;
 }
 
 const STORE_KEY = "llamp.state.v1";
@@ -102,7 +107,8 @@ function defaults(): Persisted {
     timeRemaining: false,
     uiVersion: 2,
     leftCollapsed: false,
-    settings: { accent: "orange", seekStep: 5, resume: true, showRight: true, miniMeter: true, footer: true, cover: "navy" },
+    classic: classicDefaults(),
+    settings: { skin: "modern", accent: "orange", seekStep: 5, resume: true, showRight: true, miniMeter: true, footer: true, cover: "navy" },
   };
 }
 
@@ -113,6 +119,7 @@ function loadState(): Persisted {
       const d = defaults();
       const s: Persisted = { ...d, ...JSON.parse(raw) };
       s.settings = { ...d.settings, ...(s.settings ?? {}) };
+      s.classic = { ...d.classic, ...(s.classic ?? {}) };
       if (!Array.isArray(s.closedSections)) s.closedSections = [];
       // v2: the equalizer starts hidden so the playlist is the focus.
       if ((s.uiVersion ?? 1) < 2) Object.assign(s, { eqPanel: false, uiVersion: 2 });
@@ -177,6 +184,7 @@ function fmt(sec?: number | null) {
 
 let toastTimer = 0;
 function toast(msg: string) {
+  if (classic.active) return classic.notify(msg);
   const t = $("toast");
   t.textContent = msg;
   t.classList.add("show");
@@ -432,6 +440,11 @@ async function prev() {
   const n = st.queue.length;
   if (!n) return;
   await playIndex((st.queueIndex - 1 + n) % n);
+}
+
+/** The classic Play button: resumes when paused, otherwise starts the song again. */
+function playOrRestart() {
+  return current() ? (playState === "paused" ? player.play() : playIndex(st.queueIndex)) : playPause();
 }
 
 async function playPause() {
@@ -905,6 +918,7 @@ function renderRows() {
     return;
   }
   rowsCache = filtered();
+  classic.refresh();
   renderHeader();
   const tracks = viewTracks();
   $("track-table").classList.toggle("is-empty", tracks.length === 0);
@@ -1041,6 +1055,7 @@ function renderToggles() {
   $("eq-panel").classList.toggle("hidden", !st.eqPanel);
   document.querySelector(".viz-panel")!.classList.toggle("hidden", !st.vizOn);
   $("np-time").classList.toggle("remaining", st.timeRemaining && duration > 0);
+  classic.refresh();
 }
 
 function renderAll() {
@@ -1120,6 +1135,7 @@ function pushEq() {
   eqRaf = requestAnimationFrame(() => {
     const { enabled, preamp, gains } = st.eq;
     player.setEq({ enabled, preamp, gains });
+    classic.refresh();
     save();
   });
 }
@@ -1254,8 +1270,14 @@ function renderSettings() {
   const c = st.settings;
   let html = "";
   if (settingsPage === "appearance") {
+    const skin = (id: Skin, name: string, desc: string) =>
+      `<button class="skin-card ${c.skin === id ? "on" : ""}" data-skin="${id}" role="radio" aria-checked="${c.skin === id}"><img src="/skins/${id}.png" alt=""><b>${name}</b><span>${desc}</span></button>`;
     html =
-      `<div class="set-row"><div class="lbl"><div>Accent colour</div><div>Used for highlights, sliders and the visualizer.</div></div><div class="swatches">${(Object.keys(ACCENTS) as Accent[])
+      `<div class="set-block"><label>Player skin</label><div class="skins" role="radiogroup" aria-label="Player skin">${skin("modern", "Modern", "Library, artwork and visualizer")}${skin("classic", "Throwback", "Compact late-90s player")}</div></div>` +
+      // The options below the size are for the modern skin only.
+      (classic.active
+        ? `<div class="set-row"><div class="lbl"><div>Throwback size</div><div>Original is the true 1990s pixel size.</div></div><select data-select="classicScale">${([[1, "Original"], [2, "Double"], [3, "Triple"]] as const).map(([v, l]) => `<option value="${v}" ${st.classic.scale === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>`
+        : `<div class="set-row"><div class="lbl"><div>Accent colour</div><div>Used for highlights, sliders and the visualizer.</div></div><div class="swatches">${(Object.keys(ACCENTS) as Accent[])
         .map((k) => `<button data-accent="${k}" class="${c.accent === k ? "on" : ""}" title="${ACCENTS[k].label}" style="background:linear-gradient(135deg,${ACCENTS[k].b},${ACCENTS[k].a})"></button>`)
         .join("")}</div></div>` +
       `<div class="set-row"><div class="lbl"><div>Cover for songs without artwork</div><div>Shown in lists, albums and the now-playing panel.</div></div><select data-select="cover">${[
@@ -1269,7 +1291,7 @@ function renderSettings() {
       toggleRow("miniMeter", "Mini meter", "Small level meter in the now-playing card.", c.miniMeter) +
       toggleRow("showRight", "History and now playing column", "The column on the right of the window.", c.showRight) +
       toggleRow("footer", "Status bar", "Thin bar along the bottom of the window.", c.footer) +
-      `<div class="set-row"><div class="lbl"><div>Visualizer style</div><div>Double-click the visualizer to cycle styles.</div></div><select data-select="vizMode">${VIZ_MODES.map((m) => `<option value="${m.id}" ${viz.mode === m.id ? "selected" : ""}>${m.label}</option>`).join("")}</select></div>`;
+      `<div class="set-row"><div class="lbl"><div>Visualizer style</div><div>Double-click the visualizer to cycle styles.</div></div><select data-select="vizMode">${VIZ_MODES.map((m) => `<option value="${m.id}" ${viz.mode === m.id ? "selected" : ""}>${m.label}</option>`).join("")}</select></div>`);
   } else if (settingsPage === "playback") {
     html =
       `<div class="set-row"><div class="lbl"><div>Seek step</div><div>How far the ← and → keys jump.</div></div><select data-select="seekStep">${[5, 10, 15, 30]
@@ -1341,10 +1363,12 @@ function wireSettings() {
     const acc = el.closest<HTMLElement>("[data-accent]");
     const tog = el.closest<HTMLElement>("[data-toggle]");
     const act = el.closest<HTMLElement>("[data-action]");
+    const skin = el.closest<HTMLElement>("[data-skin]");
+    if (skin) return void setSkin(skin.dataset.skin as Skin);
     if (acc) st.settings.accent = acc.dataset.accent as Accent;
     else if (tog) {
       const k = tog.dataset.toggle!;
-      if (k === "vizOn") (st.vizOn = !st.vizOn), (viz.enabled = st.vizOn);
+      if (k === "vizOn") (st.vizOn = !st.vizOn), (viz.enabled = st.vizOn && !classic.active);
       else if (k === "timeRemaining") st.timeRemaining = !st.timeRemaining;
       else if (k === "eqEnabled") $("eq-on").click();
       else (st.settings as unknown as Record<string, boolean>)[k] = !(st.settings as unknown as Record<string, boolean>)[k];
@@ -1389,6 +1413,7 @@ function wireSettings() {
       applySettings();
       renderAll();
     }
+    if (sel.dataset.select === "classicScale") classic.setScale(+sel.value as 1 | 2 | 3);
     if (sel.dataset.select === "vizMode") {
       viz.mode = st.vizMode = sel.value as VizMode;
       renderVizModes();
@@ -1608,6 +1633,7 @@ function wireTitlebar() {
 const viz = new Visualizer($<HTMLCanvasElement>("viz"), $<HTMLCanvasElement>("miniviz"));
 viz.mode = st.vizMode;
 viz.enabled = st.vizOn;
+const classic = makeClassic();
 
 function renderVizModes() {
   $("viz-modes").innerHTML = VIZ_MODES.map((m) => `<button data-mode="${m.id}" class="${viz.mode === m.id ? "active" : ""}">${m.label}</button>`).join("");
@@ -1638,6 +1664,7 @@ function onFrame(f: Frame) {
     setRangeFill(seek);
   }
   viz.push(f.spectrum, f.wave);
+  classic.frame(f, position, duration);
   if (prevState !== playState) {
     $("btn-play").innerHTML = playState === "playing" ? icons.pause : icons.play;
     renderNav();
@@ -1662,6 +1689,20 @@ function selectRow(i: number, e: MouseEvent | KeyboardEvent) {
   // Update classes in place: rebuilding rows between the two clicks of a
   // double-click would swallow the dblclick event.
   $("track-rows").querySelectorAll<HTMLElement>(".row").forEach((r) => r.classList.toggle("sel", selected.has(+r.dataset.i!)));
+  classic.selectionChanged();
+}
+
+/** Moves a song (or the whole selection it belongs to) so it sits before position `to`. */
+function moveRows(pl: Playlist, from: number, to: number) {
+  const ids = selected.has(from) ? selected : new Set([from]);
+  const moving = pl.tracks.filter((_, i) => ids.has(i));
+  to -= [...ids].filter((i) => i < to).length;
+  pl.tracks = pl.tracks.filter((_, i) => !ids.has(i));
+  pl.tracks.splice(to, 0, ...moving);
+  selected = new Set(moving.map((_, k) => to + k));
+  resyncQueue(st.view);
+  save();
+  renderAll();
 }
 
 function removeSelected() {
@@ -1685,6 +1726,13 @@ function switchView(v: ViewKey) {
   anchor = -1;
   save();
   renderAll();
+}
+
+function newPlaylist() {
+  const p: Playlist = { id: uid(), name: `Playlist ${st.playlists.length + 1}`, tracks: [] };
+  st.playlists.push(p);
+  switchView(`pl:${p.id}`);
+  return p;
 }
 
 function startRename() {
@@ -1839,9 +1887,7 @@ function wire() {
     if (!ctx.hidden && !(e.target as HTMLElement).closest("#ctx-menu")) ctx.hidden = true;
   });
   $("btn-new-pl").onclick = () => {
-    const p: Playlist = { id: uid(), name: `Playlist ${st.playlists.length + 1}`, tracks: [] };
-    st.playlists.push(p);
-    switchView(`pl:${p.id}`);
+    newPlaylist();
     startRename();
   };
   $("btn-add-files").onclick = () => addFilesDialog();
@@ -1991,17 +2037,8 @@ function wire() {
     const pl = viewPlaylist();
     const r = (e.target as HTMLElement).closest<HTMLElement>(".row");
     if (!pl || dragFrom < 0 || st.sort || search) return;
-    const ids = selected.has(dragFrom) ? [...selected].sort((a, b) => a - b) : [dragFrom];
-    let to = r ? +r.dataset.i! : pl.tracks.length;
-    const moving = ids.map((i) => pl.tracks[i]);
-    to -= ids.filter((i) => i < to).length;
-    pl.tracks = pl.tracks.filter((_, i) => !ids.includes(i));
-    pl.tracks.splice(to, 0, ...moving);
-    selected = new Set(moving.map((_, k) => to + k));
+    moveRows(pl, dragFrom, r ? +r.dataset.i! : pl.tracks.length);
     dragFrom = -1;
-    resyncQueue(st.view);
-    save();
-    renderAll();
   });
   rows.addEventListener("dragend", () => {
     dragFrom = -1;
@@ -2057,6 +2094,8 @@ function wire() {
   document.addEventListener("keydown", (e) => {
     const tgt = e.target as HTMLElement;
     if (e.ctrlKey && e.key === ",") return (e.preventDefault(), openSettings(!!$("settings").hidden));
+    const typing = tgt.matches("input[type=search], input[type=text], [contenteditable=true]");
+    if (classic.active && !typing && !document.querySelector(".modal:not([hidden])") && classic.key(e)) return;
     if (e.ctrlKey && e.key.toLowerCase() === "b") return (e.preventDefault(), e.shiftKey ? toggleRight() : toggleLeft());
     if (!$("sp-import").hidden) {
       if (e.key === "Escape") $("sp-import").hidden = true;
@@ -2066,7 +2105,7 @@ function wire() {
       if (e.key === "Escape") openSettings(false);
       return;
     }
-    if (tgt.matches("input[type=search], input[type=text], [contenteditable=true]")) {
+    if (typing) {
       if (e.key === "Escape") tgt.blur();
       return;
     }
@@ -2081,7 +2120,7 @@ function wire() {
     }
     switch (e.key.toLowerCase()) {
       case "z": prev(); break;
-      case "x": current() ? (playState === "paused" ? player.play() : playIndex(st.queueIndex)) : playPause(); break;
+      case "x": playOrRestart(); break;
       case "c": case " ": e.preventDefault(); playState === "playing" ? player.pause() : playPause(); break;
       case "v": player.stop(); break;
       case "b": next(); break;
@@ -2131,7 +2170,165 @@ async function loadLibraryFile() {
   setTimeout(() => checkGone(), 1500);
 }
 
+// ---------------------------------------------------------------------------
+// Throwback skin
+// ---------------------------------------------------------------------------
+
+async function setSkin(skin: Skin) {
+  if (st.settings.skin === skin) return;
+  st.settings.skin = skin;
+  openSettings(false);
+  if (skin === "classic") {
+    await enterClassic();
+    toast("Throwback skin on. Click the gold bolt for Settings");
+  } else {
+    viz.enabled = st.vizOn;
+    await classic.exit();
+    renderAll();
+  }
+  save();
+}
+async function enterClassic(startup = false) {
+  // This skin lists songs, so open what is playing instead of an album or artist grid.
+  if (isGridView()) st.view = st.queueSource && !isGridView(st.queueSource) ? st.queueSource : "all";
+  search = $<HTMLInputElement>("search").value = "";
+  viz.enabled = false;
+  await classic.enter(startup);
+  renderAll();
+}
+
+async function runClassic(c: Command) {
+  const pl = viewPlaylist();
+  const win = getCurrentWindow();
+  const pick = (ids: Iterable<number>) => ((selected = new Set(ids)), renderRows());
+  switch (c) {
+    case "prev": return prev();
+    case "play": return void playOrRestart();
+    case "pause": return playState === "stopped" ? undefined : playPause();
+    case "stop": return player.stop();
+    case "next": return next();
+    case "addFiles": return addFilesDialog();
+    case "addFolder": return addFolderDialog();
+    case "shuffle": $("btn-shuffle").click(); return classic.flash(`Shuffle: ${st.shuffle ? "on" : "off"}`, 1200);
+    case "repeat": $("btn-repeat").click(); return classic.flash(`Repeat: ${st.repeat}`, 1200);
+    case "time": return $("np-time").click();
+    case "settings": settingsPage = "appearance"; return openSettings(true);
+    case "modern": return setSkin("modern");
+    case "close": return win.close();
+    case "minimize": return win.minimize();
+    case "removeSelected": return removeSelected();
+    case "dupes": return removeDuplicates();
+    case "findMissing": return findMissing();
+    case "newPlaylist": return toast(`New playlist: ${newPlaylist().name}`);
+    case "savePlaylist": return pl ? exportPlaylist() : toast("Open a playlist to save it");
+    case "loadPlaylist": return importPlaylistDialog();
+    case "saveEqPreset": return $("eq-save").click();
+    case "selectAll": return pick(rowsCache.map((r) => r.i));
+    case "selectNone": return pick([]);
+    case "invert": return pick(rowsCache.filter((r) => !selected.has(r.i)).map((r) => r.i));
+    case "crop":
+    case "clear": {
+      if (!pl) return toast("Open a playlist to remove songs from it");
+      const keep = c === "crop" ? selected : new Set<number>();
+      if (c === "crop" && !keep.size) return toast("Select the songs to keep first");
+      const n = pl.tracks.length - keep.size;
+      if (!n) return;
+      if (!(await ask(`Remove ${nf.format(n)} song${n === 1 ? "" : "s"} from “${pl.name}”?`, "The songs stay in your library, and <b>files on your disk are not deleted.</b>", "Remove"))) return;
+      pl.tracks = pl.tracks.filter((_, i) => keep.has(i));
+      selected.clear();
+      resyncQueue(st.view);
+      save();
+      return renderAll();
+    }
+  }
+}
+
+function classicRowMenu(i: number): MenuItems {
+  const t = viewTracks()[i];
+  if (!t) return [];
+  const uri = t.spotifyUri ?? (isRemote(t) ? t.path : undefined);
+  const pl = viewPlaylist();
+  return [
+    ...(unavailable(t)
+      ? [{ text: "Locate local file…", action: () => void locateTrack(t) }, { text: "Find missing songs in a folder…", action: () => void findMissing() }]
+      : [{ text: "Play", action: () => void playFromView(st.view, i) }]),
+    ...(uri ? [{ text: "Open in Spotify", action: () => void spotify.open(uri).catch((e) => toast(String(e))) }] : []),
+    ...(pl || st.view === "history" ? [{ text: `Remove from ${pl ? "playlist" : "history"}`, action: () => removeSelected() }] : []),
+  ];
+}
+
+function makeClassic() {
+  return new ClassicSkin({
+    get cfg() {
+      return st.classic;
+    },
+    save,
+    run: (c) => void runClassic(c),
+    current,
+    toggles: () => ({ shuffle: st.shuffle, repeat: st.repeat, remaining: st.timeRemaining, volume: st.muted ? 0 : st.volume }),
+    eq: () => st.eq,
+    setVolume: (v) => {
+      st.volume = v;
+      st.muted = false;
+      applyVolume();
+    },
+    setBalance: (v) => void player.setBalance(v),
+    seek: (s) => void player.seek(s),
+    setEqOn: (on) => st.eq.enabled !== on && $("eq-on").click(),
+    setBand: (i, v) => {
+      if (i < 0) preampSlider.set((st.eq.preamp = v));
+      else {
+        bandSliders[i].set((st.eq.gains[i] = v));
+        st.eq.preset = $<HTMLSelectElement>("eq-preset").value = "";
+      }
+      pushEq();
+    },
+    setEq: (preamp, gains, preset) => {
+      preampSlider.set((st.eq.preamp = preamp));
+      applyGains(gains, preset);
+    },
+    presets: () => [
+      ...Object.entries(BUILTIN_PRESETS).map(([name, gains]) => ({ name, gains, custom: false })),
+      ...Object.entries(st.customPresets).map(([name, gains]) => ({ name, gains, custom: true })),
+    ],
+    bands: BAND_LABELS,
+    rows: () => rowsCache,
+    selection: () => selected,
+    select: selectRow,
+    playRow: (i) => void playFromView(st.view, i),
+    canReorder: () => !!viewPlaylist() && !st.sort && !search,
+    move: (from, to) => {
+      const pl = viewPlaylist();
+      if (pl) moveRows(pl, from, to);
+    },
+    views: () => [
+      { key: "all", name: "All songs", group: "library" as const, active: st.view === "all" },
+      { key: "history", name: "Recently played", group: "library" as const, active: st.view === "history" },
+      ...st.playlists.map((p) => ({ key: `pl:${p.id}`, name: p.name, group: "playlists" as const, active: st.view === `pl:${p.id}` })),
+    ],
+    openView: (k) => {
+      switchView(k as ViewKey);
+      toast(viewName(st.view));
+    },
+    sortBy: (key) => {
+      st.sort = key ? { key, dir: st.sort?.key === key && st.sort.dir === 1 ? -1 : 1 } : null;
+      selected.clear();
+      resyncQueue(st.view);
+      save();
+      renderRows();
+    },
+    rowMenu: classicRowMenu,
+    search: (q) => {
+      search = q;
+      renderRows();
+    },
+    isPlaying: (t) => t.path === current()?.path,
+    isUnavailable: unavailable,
+  });
+}
+
 async function main() {
+  if (st.settings.skin === "classic") document.body.classList.add("classic"); // no flash of the modern skin
   await loadLibraryFile();
   wire();
   wireSettings();
@@ -2142,6 +2339,7 @@ async function main() {
   setupEq();
   applyVolume();
   renderAll();
+  if (st.settings.skin === "classic") await enterClassic(true);
   await library.onProgress(importUpdate);
   await player.onFrame(onFrame);
   await player.onEnded(() => next(true));

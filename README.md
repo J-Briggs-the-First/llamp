@@ -29,6 +29,10 @@ macOS, Android and iOS later from the same codebase.
 - Sortable columns (click a title: ascending, descending, off) and a column picker (⋮) with Track, Bitrate,
   Sample rate, Format and File
 - Settings (gear, top left or Ctrl+,): accent colour, layout, seek step, resume, history, reset
+- Two skins (Settings › Appearance): **Modern**, and **Throwback**, a compact late-90s player with main window, equalizer
+  and playlist stacked together. Throwback has pixel artwork at the classic sizes (original, double or triple), roll-up
+  strips, a scrolling title, analyzer and oscilloscope, balance, a per-song AUTO equalizer, and native menus (right-click).
+  Click the gold bolt for Settings
 - Playlist files: import M3U, M3U8, PLS and XSPF (button, drag and drop or `llamp list.m3u8`); export as M3U8
 - Spotify playlist import (Settings › Spotify): sign in with your own Spotify app's Client ID (PKCE, no secret). Imported playlists appear under Your Spotify playlists; tracks are matched to local files, the rest are greyed out and open in Spotify
 - Custom title bar with settings; collapse buttons inside each sidebar (Ctrl+B left, Ctrl+Shift+B right); play / pause always in the centre
@@ -75,12 +79,14 @@ src-tauri/src/lib.rs             Tauri commands and the 60 fps frame event
 src/main.ts                      UI state, playlists, queue, EQ panel, shortcuts
 src/visualizer.ts                WebGL2 shader visualizer
 src/styles.css                   default dark skin
+src/classic/skin.ts              Throwback skin: layout, input, window size
+src/classic/art.ts, font.ts      Throwback artwork and bitmap font, drawn in code (original, no bitmaps)
 ```
 
 ## Roadmap
 
 1. **MVP** (done): local playback, playlists, EQ, dark skin, modern visualizer.
-2. **Classic mode**: refreshed compact classic layout, `.wsz` skin loading, skin picker,
+2. **Classic mode**: Throwback skin and skin picker (done), `.wsz` skin loading,
    Milkdrop-style presets (butterchurn), media library with artists and albums, MPRIS media keys,
    global hotkeys, gapless and crossfade, ReplayGain, internet radio.
 3. **Spotify plugin** (Premium account, Spotify developer terms), last.fm scrobbling.
