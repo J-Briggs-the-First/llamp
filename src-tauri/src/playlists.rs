@@ -105,13 +105,20 @@ fn tidy(p: PathBuf) -> PathBuf {
         }
     }
     let Ok(real) = std::fs::canonicalize(&out) else { return out };
-    let real = real.to_string_lossy();
-    let real = match real.strip_prefix(r"\\?\UNC\") {
-        Some(r) => format!(r"\\{r}"),
-        None => real.strip_prefix(r"\\?\").unwrap_or(&real).to_string(),
-    };
-    // Links and mapped drives lead somewhere else: keep the path the person uses.
-    if real.to_lowercase() == out.to_string_lossy().to_lowercase() { real.into() } else { out }
+    // Only the spelling is taken from the real path, from the file name upwards. Where the two
+    // part ways (a link, a mapped drive, a short "RUNNER~1" name) the path stays as given.
+    let mut names: Vec<_> = out.components().map(|c| c.as_os_str().to_os_string()).collect();
+    for (mine, disk) in names.iter_mut().rev().zip(real.components().rev()) {
+        let Component::Normal(disk) = disk else { break };
+        if mine.to_string_lossy().to_lowercase() != disk.to_string_lossy().to_lowercase() {
+            break;
+        }
+        *mine = disk.to_os_string();
+    }
+    if let Some(drive) = names.first_mut().filter(|n| n.to_string_lossy().ends_with(':')) {
+        drive.make_ascii_uppercase();
+    }
+    names.iter().collect()
 }
 
 fn xml_unescape(s: &str) -> String {
@@ -267,6 +274,7 @@ mod tests {
             r"..\Music\Song.mp3".into(),
             "./song.MP3".into(),
             full.clone(),
+            full.replacen("C:", "c:", 1),
             full[2..].to_string(), // "\Users\..." without the drive
             format!("file:///{}", full.replace('\\', "/")),
         ] {
