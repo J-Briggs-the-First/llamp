@@ -151,6 +151,13 @@ async fn library_read_meta_bulk(app: AppHandle, paths: Vec<String>) -> Vec<Track
     .await
     .unwrap_or_default()
 }
+/// Which of these files no longer exist (moved, renamed, or on a drive that isn't mounted).
+#[tauri::command]
+async fn library_gone(paths: Vec<String>) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || paths.into_iter().filter(|p| !std::path::Path::new(p).is_file()).collect())
+        .await
+        .unwrap_or_default()
+}
 #[tauri::command]
 fn library_cancel(cancel: State<ImportCancel>) {
     cancel.0.store(true, Ordering::Relaxed);
@@ -274,6 +281,7 @@ pub fn run() {
             library_scan_bulk,
             library_read_meta_bulk,
             library_cancel,
+            library_gone,
             state_load,
             state_save,
             startup_paths,

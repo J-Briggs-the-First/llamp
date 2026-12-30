@@ -135,7 +135,7 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border: 0; bo
 h3 { margin: 6px 8px 10px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: #c9ced6; }
 .pl-head { margin-top: 26px; }
 .nav { display: flex; flex-direction: column; gap: 2px; }
-.nav.playlists { overflow-y: auto; flex: 1; min-height: 0; }
+.nav.playlists { overflow-y: auto; flex: 0 1 auto; min-height: 40px; }
 .nav button { display: flex; align-items: center; gap: 12px; padding: 10px 12px; font-size: 14.5px; border-radius: 8px; color: var(--muted); text-align: left; position: relative; }
 .nav button svg { width: 17px; height: 17px; flex: none; }
 .nav button:hover { background: var(--panel-2); color: var(--text); }
@@ -147,7 +147,7 @@ h3 { margin: 6px 8px 10px; font-size: 12px; letter-spacing: 0.08em; text-transfo
 .nav .del { opacity: 0; padding: 0 4px; color: var(--dim); }
 .nav button:hover .del { opacity: 1; }
 .nav .del:hover { color: #fff; }
-.sidebar-foot { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.sidebar-foot { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line); margin-top: auto; }
 .ghost { text-align: left; padding: 8px 10px; color: var(--muted); border-radius: 8px; }
 .ghost:hover { color: #fff; background: var(--panel-2); }
 .add-row { display: flex; gap: 8px; }
@@ -396,3 +396,15 @@ select { height: 34px; min-width: 150px; padding: 0 10px; border-radius: 9px; bo
 .ctx-menu button:hover { background: var(--raise); }
 .ctx-menu hr { border: 0; border-top: 1px solid var(--line); margin: 5px 4px; }
 .nav .missing-count { font-size: 10.5px; color: var(--dim); }
+
+/* Collapsible sidebar sections */
+.sidebar h3.sec { cursor: pointer; display: flex; align-items: center; gap: 6px; user-select: none; outline: none; }
+.sidebar h3.sec:hover, .sidebar h3.sec:focus-visible { color: var(--text); }
+.sidebar h3.sec .chev { width: 7px; height: 7px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg) translate(-2px, -2px); transition: transform 0.15s; opacity: 0.7; }
+.sidebar h3.sec.closed .chev { transform: rotate(-45deg); }
+.app:not(.left-collapsed) .nav.sec-closed { display: none; }
+/* Column drag and drop */
+.thead span[draggable="true"] { cursor: grab; }
+.thead span.drag-src { opacity: 0.4; }
+.thead span.drop-before { box-shadow: inset 2px 0 0 var(--accent); }
+.thead span.drop-after { box-shadow: inset -2px 0 0 var(--accent); }

@@ -6,6 +6,7 @@ import { player, library, media, stateFile, playlists as plFiles, spotify, PLAYL
 import { icons } from "./icons";
 import { BAND_LABELS, BUILTIN_PRESETS, QUICK_SHAPES } from "./presets";
 import { Visualizer, VIZ_MODES, type VizMode } from "./visualizer";
+import { relocate } from "./relocate";
 import { genericCover, trackFallback } from "./covers";
 
 // ---------------------------------------------------------------------------
@@ -44,7 +45,11 @@ interface Persisted {
   /** Every track added with Add files / Add folder, whether or not it is in a playlist. */
   library: Track[];
   columns: ColKey[];
+  /** Column positions, left to right; dragged by their titles. */
+  colOrder: ColKey[];
   sort: SortSpec | null;
+  /** Left sidebar sections the person has folded away. */
+  closedSections: string[];
   view: ViewKey;
   queue: Track[];
   queueIndex: number;
@@ -66,7 +71,7 @@ interface Persisted {
 }
 
 const STORE_KEY = "llamp.state.v1";
-const APP_VERSION = "0.6.0";
+const APP_VERSION = "0.7.0";
 const uid = () => Math.random().toString(36).slice(2, 10);
 
 function defaults(): Persisted {
@@ -75,7 +80,9 @@ function defaults(): Persisted {
     playlists: [first],
     library: [],
     columns: ["n", "title", "artist", "album", "duration"],
+    colOrder: ["n", "artist", "title", "album", "trackNo", "duration", "bitrate", "sampleRate", "format", "file"],
     sort: null,
+    closedSections: [],
     view: `pl:${first.id}`,
     queue: [],
     queueIndex: -1,
@@ -104,6 +111,7 @@ function loadState(): Persisted {
       const d = defaults();
       const s: Persisted = { ...d, ...JSON.parse(raw) };
       s.settings = { ...d.settings, ...(s.settings ?? {}) };
+      if (!Array.isArray(s.closedSections)) s.closedSections = [];
       // v2: the equalizer starts hidden so the playlist is the focus.
       if ((s.uiVersion ?? 1) < 2) Object.assign(s, { eqPanel: false, uiVersion: 2 });
       return s;
@@ -210,8 +218,11 @@ function allTracks(): Track[] {
   if (memo.gen === libGen) return memo.all;
   const seen = new Set<string>();
   const out: Track[] = [];
-  for (const list of [st.library, ...st.playlists.map((p) => p.tracks)])
-    for (const t of list) if (!seen.has(t.path) && !unavailable(t)) (seen.add(t.path), out.push(t));
+  const add = (t: Track) => !seen.has(t.path) && (seen.add(t.path), out.push(t));
+  for (const t of st.library) if (!unavailable(t)) add(t);
+  for (const p of st.playlists) for (const t of p.tracks) if (!unavailable(t)) add(t);
+  // Library songs whose files have moved stay listed (greyed out) after the ones that play.
+  for (const t of st.library) if (t.missing && !isRemote(t)) add(t);
   memo.gen = libGen;
   memo.all = out;
   memo.album = memo.artist = undefined;
@@ -306,8 +317,13 @@ const COLS: Record<ColKey, ColDef> = {
   format: { label: "Format", width: "70px", value: (t) => t.format ?? (isRemote(t) ? "Spotify" : t.path.split(".").pop()?.toUpperCase()), cell: (t) => esc(t.format ?? (isRemote(t) ? "Spotify" : t.path.split(".").pop()?.toUpperCase() ?? "")) },
   file: { label: "File", width: "minmax(0, 1.6fr)", value: (t) => baseName(t.path), cell: (t) => esc(isRemote(t) ? t.path : baseName(t.path)) },
 };
-const COL_ORDER: ColKey[] = ["n", "title", "artist", "album", "trackNo", "duration", "bitrate", "sampleRate", "format", "file"];
-const visibleCols = () => COL_ORDER.filter((k) => k === "n" || k === "title" || st.columns.includes(k));
+const COL_ORDER: ColKey[] = ["n", "artist", "title", "album", "trackNo", "duration", "bitrate", "sampleRate", "format", "file"];
+/** The saved order, with any column it doesn't know yet added at the end. */
+function colOrder(): ColKey[] {
+  const known = (st.colOrder ?? []).filter((k) => k in COLS);
+  return [...known, ...COL_ORDER.filter((k) => !known.includes(k))];
+}
+const visibleCols = () => colOrder().filter((k) => k === "n" || k === "title" || st.columns.includes(k));
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 /** The view's tracks with their original positions, in the chosen sort order (no search filter). */
@@ -618,7 +634,7 @@ function guessFromName(path: string): { artist?: string; title: string } {
 
 /** Swaps greyed-out playlist entries for local songs that now match them. Returns how many were found. */
 function rematchMissing(only?: Playlist): number {
-  const local = allTracks();
+  const local = allTracks().filter((t) => !unavailable(t));
   const byPath = new Map(local.map((t) => [t.path, t]));
   // File names only count when exactly one song in the library has that name ("01.mp3" doesn't).
   const byName = new Map<string, Track | null>();
@@ -631,7 +647,8 @@ function rematchMissing(only?: Playlist): number {
     if (!prev || quality(t) > quality(prev)) byKey.set(k, t);
   }
   let fixed = 0;
-  for (const p of only ? [only] : st.playlists) {
+  const libList = { id: "", name: "", tracks: st.library } as Playlist;
+  for (const p of only ? [only] : [libList, ...st.playlists]) {
     let changed = false;
     p.tracks = p.tracks.map((t) => {
       if (!unavailable(t)) return t;
@@ -652,54 +669,97 @@ function rematchMissing(only?: Playlist): number {
       changed = true;
       return { ...hit, spotifyUri: t.spotifyUri };
     });
-    if (changed) resyncQueue(`pl:${p.id}`);
+    if (changed && p !== libList) resyncQueue(`pl:${p.id}`);
+  }
+  if (libList.tracks !== st.library) {
+    // A found library song may now sit next to its new copy: keep one entry per file.
+    const seen = new Set<string>();
+    st.library = libList.tracks.filter((t) => !seen.has(t.path) && !!seen.add(t.path));
   }
   if (fixed) libGen++;
   return fixed;
 }
 
+/** Missing songs on this computer (not Spotify-only ones), across the library and every playlist. */
+function missingLocal(): Track[] {
+  const out: Track[] = [];
+  for (const list of [st.library, ...st.playlists.map((p) => p.tracks)]) for (const t of list) if (t.missing && !isRemote(t)) out.push(t);
+  return out;
+}
+
+/** Find greyed-out songs: first in the library, then in a folder the person picks. */
 async function findMissing() {
   const pl = viewPlaylist();
-  if (!pl) return;
-  let fixed = rematchMissing(pl);
-  const left = pl.tracks.filter(unavailable).length;
+  const countLeft = () => new Set((pl ? pl.tracks.filter(unavailable) : missingLocal()).map((t) => t.path)).size;
+  let fixed = rematchMissing();
+  let moved = 0;
+  const left = countLeft();
   if (left) {
     const ok = await ask(
-      `${nf.format(left)} song${left === 1 ? " is" : "s are"} still missing`,
-      `${fixed ? `Found ${nf.format(fixed)} in your library. ` : ""}Choose a folder to look in: its music is added to your library and the greyed-out songs are matched by artist and title.`,
+      `${nf.format(left)} song${left === 1 ? " is" : "s are"} missing`,
+      `${fixed ? `Found ${nf.format(fixed)} in your library. ` : ""}Choose the folder where your music is now. Llamp works out where each song went, even if the whole collection moved to another folder or drive, then matches the rest by artist and title. The folder’s music is added to your library.`,
       "Choose folder…"
     );
-    if (ok) {
-      const res = await openDialog({ directory: true, multiple: true });
-      if (res) {
-        await addPaths(Array.isArray(res) ? res : [res], false);
-        fixed += rematchMissing(pl);
-      }
+    const res = ok ? await openDialog({ directory: true, multiple: true }) : null;
+    if (res) {
+      // Adding the folder relocates moved files and matches the rest by artist and title.
+      const before = countLeft();
+      await addPaths(Array.isArray(res) ? res : [res], false);
+      moved = lastRelocated;
+      fixed += Math.max(0, before - countLeft());
     }
   }
   save();
   renderAll();
-  const still = pl.tracks.filter(unavailable).length;
-  toast(fixed ? `Found ${nf.format(fixed)} song${fixed === 1 ? "" : "s"}${still ? `, ${nf.format(still)} still missing` : ""}` : still ? "No matches found" : "Nothing is missing");
+  const still = countLeft();
+  const total = Math.max(fixed, moved);
+  toast(
+    total
+      ? `Found ${nf.format(total)} song${total === 1 ? "" : "s"}${moved ? ` (${nf.format(moved)} by folder)` : ""}${still ? `, ${nf.format(still)} still missing` : ""}`
+      : still
+        ? "No matches found"
+        : "Nothing is missing"
+  );
+}
+
+/** Checks that library and playlist files still exist; ones that don't are greyed out. */
+async function checkGone() {
+  const paths = new Set<string>();
+  for (const list of [st.library, ...st.playlists.map((p) => p.tracks)]) for (const t of list) if (!unavailable(t)) paths.add(t.path);
+  if (!paths.size) return;
+  const gone = new Set(await library.gone([...paths]).catch(() => [] as string[]));
+  if (!gone.size) return;
+  for (const list of [st.library, ...st.playlists.map((p) => p.tracks)]) for (const t of list) if (gone.has(t.path)) t.missing = true;
+  libGen++;
+  save();
+  renderAll();
+  toast(`${nf.format(gone.size)} song${gone.size === 1 ? " has" : "s have"} moved or can’t be found. Use Find missing to show Llamp where they are now.`);
 }
 
 /** Points one greyed-out entry (or any entry) at a file the person picks. */
-async function locateTrack(pl: Playlist, index: number) {
+async function locateTrack(old: Track) {
   const res = await openDialog({ multiple: false, filters: [{ name: "Audio", extensions: AUDIO_EXTS }] });
   if (!res || Array.isArray(res)) return;
   const [meta] = await library.readMeta([res]);
   if (!meta) return toast("Couldn’t read that file");
-  const old = pl.tracks[index];
-  pl.tracks[index] = { ...meta, spotifyUri: old?.spotifyUri };
-  if (!allTracks().some((t) => t.path === meta.path)) st.library.push(meta);
+  // Every entry for that song (library and playlists) now points at the file.
+  const same = (t: Track) => t === old || (t.path === old.path && t.missing === old.missing);
+  for (const p of st.playlists) {
+    if (!p.tracks.some(same)) continue;
+    p.tracks = p.tracks.map((t) => (same(t) ? { ...meta, spotifyUri: t.spotifyUri } : t));
+    resyncQueue(`pl:${p.id}`);
+  }
+  st.library = st.library.filter((t) => !same(t) && t.path !== meta.path);
+  st.library.push(meta);
   libGen++;
-  resyncQueue(`pl:${pl.id}`);
   save();
   renderAll();
   toast(`Linked “${old?.title ?? meta.title}” to ${baseName(meta.path)}`);
 }
 
+let lastRelocated = 0;
 async function addPaths(paths: string[], toPlaylist = true) {
+  lastRelocated = 0;
   const lists = paths.filter(isPlaylistFile);
   paths = paths.filter((p) => !isPlaylistFile(p));
   for (const l of lists) await importPlaylistFile(l);
@@ -709,8 +769,16 @@ async function addPaths(paths: string[], toPlaylist = true) {
     const files = await library.scanBulk(paths);
     if (imp.cancelled) return toast("Adding music cancelled");
     if (!files.length) return toast("No supported audio files found");
+    // Songs that went missing because their folder moved: find them among these files.
+    const where = relocate([...new Set(missingLocal().map((t) => t.path))], files);
+    lastRelocated = where.size;
+    if (where.size) {
+      for (const list of [st.library, ...st.playlists.map((p) => p.tracks)])
+        for (const t of list) if (t.missing && where.has(t.path)) t.path = where.get(t.path)!;
+      libGen++;
+    }
     // Files already in the library are not read again.
-    const known = new Map(allTracks().filter((t) => !isRemote(t)).map((t) => [t.path, t]));
+    const known = new Map(allTracks().filter((t) => !unavailable(t)).map((t) => [t.path, t]));
     const fresh = files.filter((f) => !known.has(f));
     importUpdate({ phase: "reading", done: 0, total: fresh.length });
     const metas = fresh.length ? await library.readMetaBulk(fresh) : [];
@@ -745,7 +813,7 @@ async function addPaths(paths: string[], toPlaylist = true) {
     const notes = [
       already ? `${nf.format(already)} already in your library` : "",
       dupCount ? `${nf.format(dupCount)} duplicate${dupCount === 1 ? "" : "s"} skipped` : "",
-      found ? `${nf.format(found)} missing playlist song${found === 1 ? "" : "s"} found` : "",
+      found ? `${nf.format(found)} missing song${found === 1 ? "" : "s"} found${lastRelocated ? " in their new folder" : ""}` : "",
     ].filter(Boolean);
     toast(`Added ${nf.format(added.length)} song${added.length === 1 ? "" : "s"}${notes.length ? ` (${notes.join(", ")})` : ""}${secs > 3 ? ` in ${mins(secs * 1000)}` : ""}`);
   } finally {
@@ -821,7 +889,7 @@ function renderRows() {
   const grid = isGridView();
   const vp = viewPlaylist();
   $("pl-export").hidden = !vp;
-  const nMissing = vp ? vp.tracks.filter(unavailable).length : 0;
+  const nMissing = vp ? vp.tracks.filter(unavailable).length : st.view === "all" ? missingLocal().filter((t) => st.library.includes(t)).length : 0;
   $("pl-fix").hidden = !nMissing;
   $("pl-fix").textContent = `Find missing (${nf.format(nMissing)})`;
   $("pl-dupes").hidden = !(vp || st.view === "all");
@@ -897,16 +965,16 @@ function renderHeader() {
         const on = sort && sort.key === c;
         const arrow = on ? (sort!.dir === 1 ? " ▲" : " ▼") : "";
         const tip = c === "n" ? "Original order" : `Sort by ${COLS[c].label.toLowerCase()}`;
-        return `<span data-sort="${c}" class="${on ? "sorted" : ""} ${COLS[c].right ? "r" : ""}" title="${tip}">${COLS[c].label}${arrow}</span>`;
+        return `<span data-sort="${c}" draggable="true" class="${on ? "sorted" : ""} ${COLS[c].right ? "r" : ""}" title="${tip}. Drag to move">${COLS[c].label}${arrow}</span>`;
       })
       .join("") + `<span class="cols-btn" id="cols-btn" title="Choose columns">⋮</span>`;
 }
 
 function renderColMenu() {
-  const opts = COL_ORDER.filter((k) => k !== "n" && k !== "title");
+  const opts = colOrder().filter((k) => k !== "n" && k !== "title");
   $("col-menu").innerHTML =
     opts.map((k) => `<label><input type="checkbox" data-col="${k}" ${st.columns.includes(k) ? "checked" : ""}> ${COLS[k].label}</label>`).join("") +
-    `<div class="hint">Click a column title to sort. Click again to reverse, a third time to clear.</div>`;
+    `<div class="hint">Click a column title to sort (again to reverse, a third time to clear). Drag a title to move the column.</div>`;
 }
 
 async function renderNowPlaying() {
@@ -1322,7 +1390,7 @@ async function importPlaylistFile(path: string) {
   try {
     const imp = await plFiles.import(path);
     if (!imp.entries.length) return toast(`“${imp.name}” has no songs Llamp can play`);
-    const known = new Map(allTracks().map((t) => [t.path, t]));
+    const known = new Map(allTracks().filter((t) => !unavailable(t)).map((t) => [t.path, t]));
     const toRead = [...new Set(imp.entries.filter((e) => e.exists && !known.has(e.path)).map((e) => e.path))];
     const metas = toRead.length ? await library.readMetaBulk(toRead) : [];
     for (const m of metas) known.set(m.path, m);
@@ -1731,8 +1799,7 @@ function wire() {
     const uri = t?.spotifyUri ?? (isRemote(t) ? t?.path : undefined);
     const items: string[] = [];
     if (!unavailable(t)) items.push('<button data-c="play">Play</button>');
-    if (pl && unavailable(t)) items.push('<button data-c="locate">Locate local file…</button>', '<button data-c="find">Search folder for missing songs…</button>');
-    else if (pl) items.push('<button data-c="locate">Replace with another file…</button>');
+    if (unavailable(t)) items.push('<button data-c="locate">Locate local file…</button>', '<button data-c="find">Find missing songs in a folder…</button>');
     if (uri) items.push('<button data-c="spotify">Open in Spotify</button>');
     if (pl || st.view === "history") items.push("<hr>", `<button data-c="remove">Remove from ${pl ? "playlist" : "history"}</button>`);
     ctx.innerHTML = items.join("");
@@ -1746,10 +1813,9 @@ function wire() {
     const c = (e.target as HTMLElement).closest<HTMLElement>("[data-c]")?.dataset.c;
     ctx.hidden = true;
     const t = viewTracks()[ctxRow];
-    const pl = viewPlaylist();
     if (!c || !t) return;
     if (c === "play") playFromView(st.view, ctxRow);
-    else if (c === "locate" && pl) locateTrack(pl, ctxRow);
+    else if (c === "locate") locateTrack(t);
     else if (c === "find") findMissing();
     else if (c === "spotify") spotify.open(t.spotifyUri ?? t.path).catch((err) => toast(String(err)));
     else if (c === "remove") removeSelected();
@@ -1795,6 +1861,70 @@ function wire() {
     save();
     renderRows();
   });
+  // Drag a column title onto another to move it there.
+  let dragCol: ColKey | null = null;
+  const thead = $("thead");
+  const clearMarks = () => thead.querySelectorAll(".drop-before, .drop-after, .drag-src").forEach((x) => x.classList.remove("drop-before", "drop-after", "drag-src"));
+  thead.addEventListener("dragstart", (e) => {
+    const h = (e.target as HTMLElement).closest<HTMLElement>("[data-sort]");
+    if (!h) return;
+    dragCol = h.dataset.sort as ColKey;
+    h.classList.add("drag-src");
+    e.dataTransfer!.effectAllowed = "move";
+    e.dataTransfer!.setData("text/plain", dragCol);
+    e.stopPropagation();
+  });
+  const dropSide = (h: HTMLElement, x: number) => (x > h.getBoundingClientRect().left + h.offsetWidth / 2 ? "after" : "before");
+  thead.addEventListener("dragover", (e) => {
+    if (!dragCol) return;
+    const h = (e.target as HTMLElement).closest<HTMLElement>("[data-sort]");
+    e.preventDefault();
+    e.stopPropagation();
+    thead.querySelectorAll(".drop-before, .drop-after").forEach((x) => x.classList.remove("drop-before", "drop-after"));
+    if (h && h.dataset.sort !== dragCol) h.classList.add(`drop-${dropSide(h, e.clientX)}`);
+  });
+  thead.addEventListener("drop", (e) => {
+    const h = (e.target as HTMLElement).closest<HTMLElement>("[data-sort]");
+    e.preventDefault();
+    e.stopPropagation();
+    const src = dragCol;
+    dragCol = null;
+    clearMarks();
+    if (!h || !src || h.dataset.sort === src) return;
+    const order = colOrder().filter((k) => k !== src);
+    let at = order.indexOf(h.dataset.sort as ColKey);
+    if (dropSide(h, e.clientX) === "after") at++;
+    order.splice(at, 0, src);
+    st.colOrder = order;
+    save();
+    renderRows();
+  });
+  thead.addEventListener("dragend", () => ((dragCol = null), clearMarks()));
+
+  // Fold sidebar sections by clicking their titles.
+  const secNav: Record<string, string> = { lib: "nav-lib", pl: "nav-playlists", sp: "nav-spotify" };
+  const toggleSection = (h: HTMLElement) => {
+    const k = h.dataset.sec!;
+    st.closedSections = st.closedSections.includes(k) ? st.closedSections.filter((x) => x !== k) : [...st.closedSections, k];
+    applySections();
+    save();
+  };
+  document.querySelectorAll<HTMLElement>(".sidebar h3.sec").forEach((h) => {
+    h.addEventListener("click", () => toggleSection(h));
+    h.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggleSection(h)));
+  });
+  function applySections() {
+    for (const [k, id] of Object.entries(secNav)) {
+      const closed = st.closedSections.includes(k);
+      $(id).classList.toggle("sec-closed", closed);
+      const h = document.querySelector<HTMLElement>(`.sidebar h3[data-sec="${k}"]`)!;
+      h.classList.toggle("closed", closed);
+      h.title = closed ? "Show this section" : "Hide this section";
+      h.setAttribute("aria-expanded", String(!closed));
+    }
+  }
+  applySections();
+
   $("col-menu").addEventListener("change", (e) => {
     const c = e.target as HTMLInputElement;
     const k = c.dataset.col as ColKey;
@@ -1982,6 +2112,8 @@ async function loadLibraryFile() {
   libGen++;
   // Greyed-out playlist songs that have since turned up in the library.
   if (rematchMissing()) save();
+  // Then, without holding up the window, look for files that have moved.
+  setTimeout(() => checkGone(), 1500);
 }
 
 async function main() {

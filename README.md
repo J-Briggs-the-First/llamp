@@ -23,6 +23,9 @@ macOS, Android and iOS later from the same codebase.
   again, and the better-quality copy wins. Remove duplicates (Songs view, a playlist, or Settings › Library) cleans up the rest
 - Imported playlists keep songs that aren't on this computer, greyed out. Right-click to locate the file, or use
   Find missing; they are also matched automatically whenever new music is added
+- Moved your music? Missing songs are detected at startup and greyed out. Add the folder where they are now
+  (or use Find missing) and Llamp works out the new location from the folder structure, then by artist and title
+- Sidebar sections fold away by clicking their titles; columns can be dragged into any order (both remembered)
 - Sortable columns (click a title: ascending, descending, off) and a column picker (⋮) with Track, Bitrate,
   Sample rate, Format and File
 - Settings (gear, top left or Ctrl+,): accent colour, layout, seek step, resume, history, reset

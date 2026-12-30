@@ -74,6 +74,7 @@ export const library = {
   scanBulk: (paths: string[]) => invoke<string[]>("library_scan_bulk", { paths }),
   readMetaBulk: (paths: string[]) => invoke<Track[]>("library_read_meta_bulk", { paths }),
   cancel: () => invoke<void>("library_cancel"),
+  gone: (paths: string[]) => invoke<string[]>("library_gone", { paths }),
   onProgress: (cb: (p: ImportProgress) => void): Promise<UnlistenFn> => listen<ImportProgress>("library://progress", (e) => cb(e.payload)),
   /** URL that serves a track's cover art straight from disk (404 when it has none). */
   coverUrl: (path: string) => convertFileSrc(path, "cover"),

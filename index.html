@@ -62,13 +62,13 @@
       <!-- Left: library and playlists -->
       <aside class="sidebar">
         <div class="side-head">
-          <h3>Your library</h3>
+          <h3 class="sec" data-sec="lib" tabindex="0">Your library<i class="chev"></i></h3>
           <button class="icon small collapse" id="btn-left" title="Collapse sidebar (Ctrl+B)" aria-label="Collapse sidebar"></button>
         </div>
         <nav class="nav" id="nav-lib"></nav>
-        <h3 class="pl-head">Your playlists</h3>
+        <h3 class="pl-head sec" data-sec="pl" tabindex="0">Your playlists<i class="chev"></i></h3>
         <nav class="nav playlists" id="nav-playlists"></nav>
-        <h3 class="pl-head" id="sp-head" hidden>Your Spotify playlists</h3>
+        <h3 class="pl-head sec" data-sec="sp" id="sp-head" tabindex="0" hidden>Your Spotify playlists<i class="chev"></i></h3>
         <nav class="nav playlists" id="nav-spotify" hidden></nav>
         <div class="sidebar-foot">
           <button class="ghost" id="btn-new-pl" title="New playlist"><span class="ico" id="ico-new"></span><span class="lbl">New playlist</span></button>
